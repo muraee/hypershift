@@ -7053,6 +7053,14 @@ A failure here often means a software bug or a non-stable cluster.</p>
 <td><p>KubeVirtNodesLiveMigratable indicates if all nodes (VirtualMachines) of the kubevirt
 hosted cluster can be live migrated without experiencing a node restart</p>
 </td>
+</tr><tr><td><p>&#34;ManagementClusterResourcePressure&#34;</p></td>
+<td><p>ManagementClusterResourcePressure indicates whether any control plane pods
+are experiencing scheduling failures due to resource pressure on the
+management cluster (e.g., insufficient CPU, memory, or node capacity).
+<strong>True</strong> means one or more control plane pods cannot be scheduled.
+<strong>False</strong> means all control plane pods are scheduled or running.
+<strong>Unknown</strong> means the pod status could not be determined.</p>
+</td>
 </tr><tr><td><p>&#34;PlatformCredentialsFound&#34;</p></td>
 <td><p>PlatformCredentialsFound indicates that credentials required for the
 desired platform are valid.
@@ -11270,6 +11278,23 @@ SecretEncryptionStatus
 <p>secretEncryption tracks the state of secret encryption key rotation and re-encryption.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>installation,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStatus">
+InstallationStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>installation tracks the progress of initial cluster provisioning.
+When omitted, the HyperShift operator has not yet computed installation
+progress for this cluster (for example, while an older HyperShift operator
+that does not populate this field is still running).</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###HostedControlPlaneInitializationStatus { #hypershift.openshift.io/v1beta1.HostedControlPlaneInitializationStatus }
@@ -12572,25 +12597,6 @@ stream, it does not render a payload and reports PayloadGenerated=False.</p>
 </tr>
 <tr>
 <td>
-<code>rolloutGlobalConfig,omitzero</code></br>
-<em>
-<a href="#hypershift.openshift.io/v1beta1.ConfigMapReference">
-ConfigMapReference
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>rolloutGlobalConfig references an IgnitionPayload-owned ConfigMap in the
-IgnitionPayload&rsquo;s namespace holding the rollout-relevant subset of the hosted
-cluster&rsquo;s global configuration, canonicalized and authored by the consumer. The
-content is read from the &ldquo;config&rdquo; key and feeds the rollout hash; a ConfigMap
-missing that key contributes nothing. When omitted, no global configuration
-contributes to the payload.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>additionalRolloutInputs</code></br>
 <em>
 string
@@ -12602,11 +12608,12 @@ string
 that are not otherwise captured by the referenced ConfigMaps. It is folded into the rollout
 hash only (never into configHash), so setting or changing it advances rolloutGeneration and
 rolls running nodes, while the payload bytes (and configHash) are unaffected. Use it to roll
-running nodes for a change the rollout hash would otherwise miss — typically an input that
-lives in a managementConfigMaps ConfigMap (which on its own only refreshes the payload for new
-nodes) but must also roll existing nodes, e.g. the API server endpoint identity (access mode,
-advertise address, port) carried in the apiserver-HAProxy config. It stays out of configHash
-so configHash remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
+running nodes for a change the rollout hash would otherwise miss: an input that lives in a
+managementConfigMaps ConfigMap (which on its own only refreshes the payload for new nodes),
+such as the API server endpoint identity carried in the apiserver-HAProxy config, or a change
+to the hosted cluster&rsquo;s global configuration, which reaches the payload through the control
+plane rather than through any referenced ConfigMap. It stays out of configHash so configHash
+remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
 so the rollout hash stays deterministic. When omitted, no out-of-band input contributes to the
 rollout hash.</p>
 </td>
@@ -12985,6 +12992,126 @@ signed by the cluster&rsquo;s root CA.</p>
 <p>Note: a cluster-admin in the hosted cluster can override the default ingress
 controller&rsquo;s certificate directly. That override takes precedence and the
 certificate referenced here is no longer served.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###InstallationStage { #hypershift.openshift.io/v1beta1.InstallationStage }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStatus">InstallationStatus</a>)
+</p>
+<p>
+<p>InstallationStage describes the current phase of a HostedCluster during
+initial provisioning. The value progresses forward through the defined
+stages and never moves backward.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;APIServerAvailable&#34;</p></td>
+<td><p>InstallationStageAPIServerAvailable indicates that the Kubernetes API
+server is reachable and serving requests.</p>
+</td>
+</tr><tr><td><p>&#34;ControlPlaneProvisioning&#34;</p></td>
+<td><p>InstallationStageControlPlaneProvisioning indicates that control plane
+components are being created and started.</p>
+</td>
+</tr><tr><td><p>&#34;InfrastructureReady&#34;</p></td>
+<td><p>InstallationStageInfrastructureReady indicates that infrastructure
+prerequisites (networking, DNS, load balancers) are available.</p>
+</td>
+</tr><tr><td><p>&#34;Initializing&#34;</p></td>
+<td><p>InstallationStageInitializing indicates the cluster has been created
+but no control plane components have started yet.</p>
+</td>
+</tr><tr><td><p>&#34;InstallationComplete&#34;</p></td>
+<td><p>InstallationStageInstallationComplete indicates that the cluster
+installation has completed successfully.</p>
+</td>
+</tr><tr><td><p>&#34;WaitingForOperators&#34;</p></td>
+<td><p>InstallationStageWaitingForOperators indicates that the hosted control
+plane KubeConfig is available and the cluster is waiting for the
+ClusterVersion to report all operators as available.</p>
+</td>
+</tr><tr><td><p>&#34;WorkerAvailable&#34;</p></td>
+<td><p>InstallationStageWorkerAvailable indicates that at least one worker
+node has joined the cluster and is healthy.</p>
+</td>
+</tr></tbody>
+</table>
+###InstallationStatus { #hypershift.openshift.io/v1beta1.InstallationStatus }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterStatus">HostedClusterStatus</a>)
+</p>
+<p>
+<p>InstallationStatus tracks the progress of initial cluster provisioning.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>stage</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStage">
+InstallationStage
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>stage is the current phase of the installation lifecycle.
+When omitted, the HyperShift operator has not yet evaluated the
+installation stage for this cluster.
+The HyperShift operator only advances this value forward through the stages
+listed below; it does not move it backward if a precondition is later lost.
+Current health is reported by the HostedCluster conditions, not by this field.
+Valid values are Initializing, InfrastructureReady, ControlPlaneProvisioning,
+APIServerAvailable, WorkerAvailable, WaitingForOperators and InstallationComplete.
+When set to Initializing, the cluster has been created but no control plane
+components have started yet.
+When set to InfrastructureReady, infrastructure prerequisites (networking, DNS,
+load balancers) are available.
+When set to ControlPlaneProvisioning, control plane components are being
+created and started.
+When set to APIServerAvailable, the Kubernetes API server is reachable and
+serving requests.
+When set to WorkerAvailable, at least one worker node has joined the cluster
+and is healthy.
+When set to WaitingForOperators, the hosted control plane KubeConfig is
+available and the cluster is waiting for the ClusterVersion to report all
+operators as available.
+When set to InstallationComplete, the cluster installation has completed
+successfully.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>lastTransitionTime,omitempty,omitzero</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#time-v1-meta">
+Kubernetes meta/v1.Time
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>lastTransitionTime is the time at which stage last transitioned
+to a new value.
+When omitted, stage has not yet been set.
+For clusters installed before this field existed, this is the time the field
+was first populated after upgrade, not the original installation time.</p>
 </td>
 </tr>
 </tbody>

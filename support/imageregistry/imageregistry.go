@@ -33,40 +33,79 @@ func HCPControlPlaneReleaseImage(hcp *hyperv1.HostedControlPlane) string {
 //
 //  1. The image specified by the ControlPlaneOperatorImageAnnotation on the
 //     HostedCluster resource itself
-//  2. The hypershift image specified in the release payload indicated by the
+//  2. The override configured in overrides.yaml for the HostedCluster's platform
+//     and control plane release version, when CPO overrides are enabled
+//  3. The hypershift image specified in the release payload indicated by the
 //     HostedCluster's release field
-//  3. The hypershift-operator's own image for release versions 4.9 and 4.10
-//  4. The registry.ci.openshift.org/hypershift/hypershift:4.8 image for release
+//  4. The hypershift-operator's own image for release versions 4.9 and 4.10
+//  5. The registry.ci.openshift.org/hypershift/hypershift:4.8 image for release
 //     version 4.8
 //
 // If no image can be found according to these rules, an error is returned.
 func GetControlPlaneOperatorImage(ctx context.Context, hc *hyperv1.HostedCluster, releaseProvider releaseinfo.Provider, hypershiftOperatorImage string, pullSecret []byte) (string, error) {
+	image, _, err := controlPlaneOperatorImage(ctx, hc, releaseProvider, hypershiftOperatorImage, pullSecret)
+	return image, err
+}
+
+// ResolveControlPlaneOperatorImage resolves the control plane operator image like
+// GetControlPlaneOperatorImage, and also returns the pull secret to use when looking
+// up that image's metadata.
+//
+// controlPlaneReleasePullSecret may carry an additional, provider-supplied
+// credential for a privately hosted control plane release (see support/pullsecret).
+// It is used to read the control plane release payload. The returned pull secret is
+// controlPlaneReleasePullSecret only when the image was taken from that payload; an
+// image from the ControlPlaneOperatorImageAnnotation, the CPO overrides or the
+// hypershift-operator fallback gets pullSecret instead. The additional credential
+// replaces the cluster's entry for its registry host, so handing it to an image that
+// is not in the private release could make an otherwise readable image unreadable.
+func ResolveControlPlaneOperatorImage(ctx context.Context, hc *hyperv1.HostedCluster, releaseProvider releaseinfo.Provider, hypershiftOperatorImage string, pullSecret, controlPlaneReleasePullSecret []byte) (image string, imagePullSecret []byte, err error) {
+	image, fromPayload, err := controlPlaneOperatorImage(ctx, hc, releaseProvider, hypershiftOperatorImage, controlPlaneReleasePullSecret)
+	if err != nil {
+		return "", nil, err
+	}
+	if fromPayload {
+		return image, controlPlaneReleasePullSecret, nil
+	}
+	return image, pullSecret, nil
+}
+
+// cpoImageOverride resolves the control plane operator image configured in
+// overrides.yaml for a platform and payload version. It is a variable so tests
+// can exercise the resolver against a fixed set of overrides.
+var cpoImageOverride = controlplaneoperatoroverrides.CPOImage
+
+// controlPlaneOperatorImage implements GetControlPlaneOperatorImage and reports
+// whether the image was taken from the control plane release payload.
+func controlPlaneOperatorImage(ctx context.Context, hc *hyperv1.HostedCluster, releaseProvider releaseinfo.Provider, hypershiftOperatorImage string, pullSecret []byte) (image string, fromPayload bool, err error) {
 	if val, ok := hc.Annotations[hyperv1.ControlPlaneOperatorImageAnnotation]; ok {
-		return val, nil
+		return val, false, nil
 	}
 	releaseInfo, err := releaseProvider.Lookup(ctx, HCControlPlaneReleaseImage(hc), pullSecret)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	version, err := semver.Parse(releaseInfo.Version())
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	// Look overrides up with the payload's own version string, including any
+	// suffix (for example 4.20.15-hotfix34123420), so glob entries can match it.
 	if controlplaneoperatoroverrides.IsOverridesEnabled() {
-		overrideImage := controlplaneoperatoroverrides.CPOImage(string(hc.Spec.Platform.Type), version.String())
+		overrideImage := cpoImageOverride(string(hc.Spec.Platform.Type), releaseInfo.Version())
 		if overrideImage != "" {
-			return overrideImage, nil
+			return overrideImage, false, nil
 		}
 	}
 
 	if hypershiftImage, exists := releaseInfo.ComponentImages()["hypershift"]; exists {
-		return hypershiftImage, nil
+		return hypershiftImage, true, nil
 	}
 
 	if version.Minor < 9 {
-		return "", fmt.Errorf("unsupported release image with version %s", version.String())
+		return "", false, fmt.Errorf("unsupported release image with version %s", version.String())
 	}
-	return hypershiftOperatorImage, nil
+	return hypershiftOperatorImage, false, nil
 }
 
 // GetControlPlaneOperatorImageLabels resolves the appropriate control plane

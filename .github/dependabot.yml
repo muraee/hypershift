@@ -6,8 +6,7 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "friday"
+      interval: "daily"
       time: "01:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -28,21 +27,25 @@ updates:
       golang-dependencies:
         patterns:
           - "golang*"
-      k8s-dependencies:
-        patterns:
-          - "k8s.*"
-      sigs-k8s-dependencies:
-        patterns:
-          - "sigs.k8s*"
       misc-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "sigs.k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
   # Hack/tools Go module
   - package-ecosystem: "gomod"
     directory: "/hack/tools"
     schedule:
-      interval: "weekly"
-      day: "friday"
+      interval: "daily"
       time: "01:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -51,19 +54,25 @@ updates:
       - "area/ci-tooling"
       - "ok-to-test"
     groups:
-      k8s-dependencies:
-        patterns:
-          - "k8s.*"
-          - "sigs.k8s*"
       misc-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "sigs.k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
   # API Go module
   - package-ecosystem: "gomod"
     directory: "/api/"
     schedule:
-      interval: "weekly"
-      day: "friday"
+      interval: "daily"
       time: "01:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -78,21 +87,25 @@ updates:
       golang-dependencies:
         patterns:
           - "golang*"
-      k8s-dependencies:
-        patterns:
-          - "k8s.*"
-      sigs-k8s-dependencies:
-        patterns:
-          - "sigs.k8s*"
       misc-dependencies:
         patterns:
           - "*"
+    ignore:
+      - dependency-name: "k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "sigs.k8s.io/*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
   # GitHub Actions
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "friday"
+      interval: "daily"
       time: "01:00"
       timezone: "Etc/UTC"
     commit-message:
@@ -108,8 +121,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "friday"
+      interval: "daily"
       time: "01:00"
       timezone: "Etc/UTC"
     commit-message:

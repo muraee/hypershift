@@ -166,6 +166,7 @@ These are a set of tasks we need to perform on every OCP branching. We need to:
 1. Update the Renovate configuration to include the new release branch - Update Renovate
 1. Update the GitHub Actions branch filters and verify the checks on the new release branch - Update GitHub Actions
 1. Update the OpenShift Release repository to fix the step registry configuration files - OpenShift/Release
+1. Update the node pool version matrix and release inputs in the OpenShift Release repository - Update Node Pool Versions and Release Inputs
 1. Update TestGrid to include the new OCP version tests - TestGrid
 1. Add upgrade-from-.0 periodic jobs for ROSA and ARO HCP once the new version is GA - Upgrade-from-.0 Periodics
 
@@ -174,6 +175,7 @@ These are a set of tasks we need to perform on every OCP branching. We need to:
 
     - There are at least two accepted nightly payloads for the new release.
     - The supported versions in the HyperShift repository are updated.
+    - The node pool version matrices and release inputs in `openshift/release` match the new version.
 
 ---
 ### HyperShift Repository
@@ -274,6 +276,66 @@ We should also ensure that the latest release branch is using the Hypershift Ope
 Example Release Branch PR (4.21)
 
 Example Release Branch PR (4.22)
+
+#### Update Node Pool Versions and Release Inputs
+
+Test Platform updates the shared step registry, but the HyperShift-specific matrices and release inputs under `ci-operator/config/openshift/hypershift/` need a manual pass on every branching.
+
+**Node pool skew matrix.** HyperShift supports n-3 skew (`ValidateVersionSkew` in `support/supportedversion/version.go`), and OCP 5.x normalizes onto 4.x (`5.0` == `4.23`), so a HostedCluster at 5.2 requires NodePools at 4.22 or newer. The e2e suites also hardcode the expected skew outcome per level: `test/e2e/nodepool_test.go` registers N1..N3 as supported and N4 as unsupported.
+
+Find every place that pins a NodePool release:
+
+```shell
+grep -n "NODEPOOL_N._VERSION\|n[1-4]minor" ci-operator/config/openshift/hypershift/*.yaml
+```
+
+Update:
+
+- `openshift-hypershift-main.yaml`: `NODEPOOL_N1_VERSION` .. `NODEPOOL_N4_VERSION` for `e2e-aws`, `e2e-aws-minimal`, `e2e-aws-techpreview`, `e2e-aks` and `e2e-aks-autonode`
+- `openshift-hypershift-release-<version>.yaml`: the same tests in the new branch's own presubmit config
+- `openshift-hypershift-release-<version>__periodics.yaml`: the `multi-n1minor` .. `multi-n4minor` candidates, consumed as `OCP_IMAGE_N1` .. `OCP_IMAGE_N4`, and the non-multi `n1minor` candidate consumed as `OCP_IMAGE_N1`
+
+Leave alone on purpose:
+
+- `e2e-aws-5-0` and `e2e-aks-5-0`, which run a 5.0 HostedCluster and keep the older matrix
+- `e2e-v2-aws` and `e2e-v2-azure-self-managed`, which only set `NODEPOOL_N1_VERSION`; that value stays within n-3 across a branching
+
+For a 5.2 HostedCluster the matrix is `5.1 / 5.0 / 4.22 / 4.21`: N-1 and N-2 stay on 5.x, N-3 is the 4.22 skew boundary, and N-4 stays outside the window as the negative case. A stale matrix shows up as:
+
+```text
+incorrect condition: wanted SupportedVersionSkew=True, got SupportedVersionSkew=False: UnsupportedSkew(NodePool minor version 4.21 is less than 4.22, which is the minimum NodePool version compatible with the 5.2 HostedCluster)
+```
+
+Example PR for the 5.2 matrix
+
+**Release inputs.** Candidates under `releases:` accept `relative`, which asks the release controller for an older validated payload (`relative: 1` is the previous accepted release in the stream). ci-operator resolves every declared release into the job graph whether or not a job consumes it, so a declaration nothing uses can still fail jobs that are not multi-arch at all. When the stream has a single accepted payload, `e2e-aws` itself fails in 0s:
+
+```text
+could not resolve inputs: could not determine inputs for step [release:multi-initial]: failed to resolve release multi-initial: failed to request latest release: server responded with 404: no tags exist within the release that satisfy the request
+```
+
+Two cases:
+
+- **Declared but not consumed.** Check with `grep -rn "release:multi-initial" ci-operator/step-registry`. If nothing references it, delete the declaration: that removes the dependency without changing what any test does. Example PR for the 5.2 cleanup
+- **Consumed as an upgrade baseline** (the periodics pass it as `OCP_IMAGE_PREVIOUS`). Keep `relative: 1`. Dropping it would make "previous release" equal to the current one and turn the upgrade into a no-op.
+
+If a `relative` value does have to change, `make ci-operator-config` must produce no diff, and determinize strips `relative: 0`, so omit the field rather than setting it to zero.
+
+!!! note
+    Waiting for a second accepted payload can deadlock when the release a suite needs `relative: 1` from is itself gated by a blocking verify job: the verify job cannot start until a second nightly is accepted, and no nightly is accepted until that job passes. For the multi-arch stream the blocking job is `hypershift-e2e-aks-multi-x-ax`, declared in `core-services/release-controller/_releases/release-ocp-<version>-multi.json`. Ways out, and who decides:
+
+    - Test Platform can mark that verify job `optional` in the same file while the stream stabilises.
+    - TRT/ART can force-accept a payload.
+    - Test Platform can replace the same-stream `relative: 1` input with the release controller's `upgradeFrom: Previous`.
+
+    None of these is a config edit in the HyperShift repo; each needs agreement with the owning team.
+
+To check the current state of a stream:
+
+```shell
+VERSION=<version>   # the release being branched, e.g. 5.3
+curl -s "https://multi.ocp.releases.ci.openshift.org/api/v1/releasestream/${VERSION}.0-0.nightly-multi/tags" | jq -r '.tags[] | "\(.name) \(.phase)"'
+```
 
 ---
 
@@ -410,6 +472,10 @@ make api-docs
 
 The CPO (Control Plane Operator) overrides mechanism allows you to specify custom Control Plane Operator images for specific OpenShift versions and platforms. This is particularly useful for applying hotfixes and patches before they're officially released.
 
+Override versions can be exact strings or glob patterns, so `4.20.15-*` covers
+every payload built from 4.20.15 with a suffix without naming the (possibly
+private) build string. See Version Matching.
+
 ## Configuration File Structure
 
 The CPO overrides are configured using a YAML file with the following structure:
@@ -451,7 +517,7 @@ Each platform can contain:
 #### `overrides` (Array)
 A list of version-specific CPO image overrides:
 
-- **`version`** (string): The exact OpenShift version (e.g., "4.17.9", "4.16.17")
+- **`version`** (string): The OpenShift version the override applies to. Either an exact version string (`"4.17.9"`, or a full payload version such as `"4.17.9-hotfix34123420"`), or a glob pattern (`"4.17.9-*"`), which matches every payload whose version matches the pattern. See Version Matching.
 - **`cpoImage`** (string): The full container image reference to use for this version
 
 #### `testing` (Object, Optional)
@@ -502,7 +568,7 @@ platforms:
 
 1. **Override Check**: When a HostedCluster is created or updated, the system checks if CPO overrides are enabled
 2. **Platform Lookup**: The system looks up overrides for the specific platform (case-insensitive)
-3. **Version Match**: If the platform exists, it searches for an exact version match
+3. **Version Match**: If the platform exists, it searches for a version match (see Version Matching)
 4. **Fallback**: If no override is found, the default CPO image from the OpenShift release is used
 
 ### Platform Handling
@@ -510,6 +576,73 @@ platforms:
 - Platform names are **case-insensitive** (`AWS`, `aws`, `Aws` all work)
 - Unknown platforms return empty string (graceful degradation)
 - Missing platforms in configuration are handled safely (no panics)
+
+### Version Matching
+
+The version HyperShift compares against is the `metadata.name` of the
+`release-manifests/image-references` file inside the release payload image. That
+is the payload's own version string, so it includes any suffix the payload was
+built with — for example `4.20.15`, `4.20.15-hotfix34123420`, or
+`4.20.15-0.nightly-2026-01-01-123456`.
+
+Override lookup runs in two steps:
+
+1. **Exact match**: if an entry's `version` equals the payload version as a
+   literal string, that entry applies. `version: "4.20.15"` matches only the
+   plain `4.20.15` payload; `version: "4.20.15-hotfix34123420"` matches only
+   that build.
+2. **Glob match**: otherwise, entries whose `version` contains glob wildcards
+   are tried in the order they appear in the file, and the first match applies.
+   Patterns use the syntax accepted by Go's
+   `path.Match`: `*` matches any run of
+   characters (except `/`), `?` matches one character, and `[...]` matches a
+   character class. A glob must start with a literal `major.minor.patch-`
+   prefix, so it can only cover build suffixes of one release and never the
+   plain release or another version.
+
+An exact match always wins over a glob, regardless of where the entries are
+listed. If several entries repeat the same exact version, the last one wins, so
+appending a corrected entry at the end of the file still supersedes the earlier
+one. Globs resolve to the first match, so list a more specific pattern before a
+less specific one (`4.20.15-hotfix*` before `4.20.15-*`).
+
+Use a glob to cover the suffixed builds of a z-stream without disclosing the
+build string, which may be private:
+
+```yaml
+platforms:
+  aws:
+    overrides:
+      # Every suffixed build of 4.20.15, e.g. 4.20.15-hotfix34123420.
+      - version: "4.20.15-*"
+        cpoImage: "quay.io/hypershift/control-plane-operator-aws:4.20.15"
+      # Optional: also override the plain 4.20.15 payload.
+      - version: "4.20.15"
+        cpoImage: "quay.io/hypershift/control-plane-operator-aws:4.20.15"
+      # Optional: pin one specific build, overriding the glob above.
+      - version: "4.20.15-hotfix34123420"
+        cpoImage: "quay.io/hypershift/control-plane-operator-aws:4.20.15-hotfix34123420"
+```
+
+With this configuration:
+
+- `4.20.15` uses the second image; the glob does not apply because the pattern
+  requires the `-` after the version.
+- `4.20.15-hotfix34123420` uses the third image (exact match beats the glob).
+- `4.20.15-hotfix99999999` uses the first image.
+- `4.21.0` and any other version match nothing and keep the image shipped in
+  the payload.
+
+The payload version must be a valid semantic version. HyperShift parses it
+while reconciling the HostedCluster and blocks reconciliation when it cannot, so
+a suffix such as `-hotfix34123420` or `-0.nightly-2026-01-01-123456` works, but
+one with characters semver does not allow (for example `4.20.15-hotfix_1`) does
+not make the cluster usable. `oc adm release new --name` enforces the same rule.
+
+Malformed or unscoped patterns are rejected when the overrides are loaded (the
+operator fails to start with an `invalid version pattern` error), so a typo such
+as `4.20.15-[` cannot silently disable an override, and a pattern such as
+`4.20.*` or `4.20.15*` cannot widen the match by accident.
 
 ## Enabling CPO Overrides
 
@@ -531,7 +664,9 @@ The override configuration files are embedded in the binary at build time:
 ## Best Practices
 
 ### Version Management
-- Use exact version strings (e.g., "4.17.9", not "4.17.x")
+- Use exact `major.minor.patch` strings (e.g., "4.17.9", not "4.17.x") for the plain payload of a release
+- Use a glob such as "4.17.9-*" to cover suffixed builds (hotfix, nightly) of that release without listing the build string
+- Add a full suffixed version string (e.g., "4.17.9-hotfix34123420") only when one specific build must be pinned over the glob
 - Keep override lists sorted by version for maintainability
 
 ### Image References
@@ -596,6 +731,148 @@ To run override tests:
    - All tests will use the configured override test releases
    - `TestCreateCluster` will automatically verify the CPO override image is correctly applied
 
+## Testing With a Payload That Carries a Version Suffix
+
+To validate suffix matching end to end you do not need a real hotfix payload:
+you can publish a copy of any regular release payload under a version that has
+an arbitrary suffix. `oc adm release new --name` rewrites the payload's
+`image-references` name — the value HyperShift reads as the release version —
+while keeping every component image and manifest of the source payload.
+
+The example below uses AWS and `4.20.15` with the suffix `-hotfix34123420`.
+
+### 1. Publish the payload copy
+
+```bash
+# Registry credentials with access to the source payload's component images.
+PULL_SECRET=${PULL_SECRET:-/path/to/pull-secret.json}
+
+SOURCE=quay.io/openshift-release-dev/ocp-release:4.20.15-x86_64
+# Any registry/tag you can push to. Keep the tag version-shaped (see the note below).
+TARGET=quay.io/<your-org>/ocp-release:4.20.15-hotfix34123420
+
+oc adm release new \
+  --registry-config "${PULL_SECRET}" \
+  --from-release "${SOURCE}" \
+  --name 4.20.15-hotfix34123420 \
+  --to-image "${TARGET}"
+```
+
+`--name` must be a valid semantic version, so use a semver-valid suffix such as
+`-hotfix34123420`; `oc adm release new` rejects names it cannot parse.
+Rebuilding pulls the manifests of every operator image in the source payload but
+mirrors no component images — the copy still references the originals — so it
+takes a few minutes and no large pushes.
+
+Confirm the new payload reports the suffixed version:
+
+```bash
+oc adm release info "${TARGET}" | head -3
+# Name:           4.20.15-hotfix34123420
+```
+
+You can also inspect the exact value HyperShift reads:
+
+```bash
+oc adm release extract --from="${TARGET}" --to=/tmp/suffixed-payload
+python3 -c 'import json; print(json.load(open("/tmp/suffixed-payload/image-references"))["metadata"]["name"])'
+# 4.20.15-hotfix34123420
+```
+
+To check the payload without pushing it anywhere, replace `--to-image` with
+`--to-dir /tmp/suffixed-payload`; the resulting `image-references` has the same
+`metadata.name`.
+
+!!! note
+    Override matching only cares about `--name`, not the image tag. Keep the tag
+    version-shaped anyway (`:4.20.15-hotfix34123420`): the `TEST_CPO_OVERRIDE`
+    e2e helpers derive the expected version from the image tag, not from the
+    payload contents.
+
+### 2. Add the override and enable overrides
+
+Add a glob override so it covers the suffixed build without naming it:
+
+```yaml
+platforms:
+  aws:
+    overrides:
+      - version: "4.20.15-*"
+        cpoImage: "quay.io/hypershift/control-plane-operator-aws:4.20.15"
+```
+
+Add a plain `version: "4.20.15"` entry as well if the un-suffixed payload should
+be overridden too; the glob alone does not match it.
+
+Rebuild the HyperShift operator image with the updated `overrides.yaml` and
+install or upgrade it with overrides enabled:
+
+```bash
+bin/hypershift install --enable-cpo-overrides ...
+```
+
+That flag sets `ENABLE_CPO_OVERRIDES=1` on the operator deployment. On an
+existing installation you can instead patch the deployment:
+
+```bash
+oc -n hypershift set env deployment/operator ENABLE_CPO_OVERRIDES=1
+```
+
+### 3. Create or point a HostedCluster at the suffixed payload
+
+For a fresh cluster, pass the rebuilt payload as the release image:
+
+```bash
+hypershift create cluster aws \
+  --name suffix-test \
+  --release-image "${TARGET}" \
+  ...
+```
+
+For an existing cluster, set it as the control plane release so only the
+control plane (where the override is applied) moves to the new payload:
+
+```bash
+oc patch hostedcluster -n clusters <cluster-name> --type merge \
+  -p "{\"spec\":{\"controlPlaneRelease\":{\"image\":\"${TARGET}\"}}}"
+```
+
+### 4. Verify the override was applied
+
+The control-plane-operator pod must run the override image, not the `hypershift`
+image from the payload:
+
+```bash
+oc get pods -n clusters-<cluster-name> -l app=control-plane-operator \
+  -o jsonpath='{.items[*].spec.containers[?(@.name=="control-plane-operator")].image}'
+# quay.io/hypershift/control-plane-operator-aws:4.20.15
+```
+
+Useful negative and precedence checks:
+
+- With only `version: "4.20.15-*"` configured, a HostedCluster pointed at
+  `${TARGET}` must show the override image, while one pointed at
+  `ocp-release:4.20.15-x86_64` must keep the `hypershift` image shipped in the
+  payload: the glob requires the `-` after the version.
+- Add `version: "4.20.15"` as well: the plain payload now uses the override too,
+  and `${TARGET}` still matches the glob.
+- Add `version: "4.20.15-hotfix34123420"`: `${TARGET}` uses that entry's image
+  (exact match wins over the glob), while a payload named
+  `4.20.15-hotfix99999999` keeps the glob image.
+- Point a HostedCluster at a payload with a different base version (e.g.
+  `4.21.0`): it must keep the payload's `hypershift` image.
+
+### 5. Run the unit tests
+
+```bash
+go test ./hypershift-operator/controlplaneoperator-overrides/... \
+  -run 'TestCPOImage|TestBaseVersion' -v
+go test ./support/imageregistry/... -run TestGetControlPlaneOperatorImage -v
+```
+
+The `support/imageregistry` package uses generated mocks; run `make generate`
+first if the package fails to build with missing `NewMock*` symbols.
+
 ## Troubleshooting
 
 ### Common Issues
@@ -603,7 +880,17 @@ To run override tests:
 1. **Override Not Applied**
    - Check if `ENABLE_CPO_OVERRIDES=1` is set
    - Verify platform name matches exactly (case-insensitive)
-   - Confirm version string is exact match
+   - Check which version HyperShift sees for the payload:
+     `oc adm release info <payload-image> | head -3`. If it carries a suffix
+     (e.g., `4.20.15-hotfix34123420`), add a matching glob such as
+     `version: "4.20.15-*"` or the exact suffixed string; a plain `4.20.15`
+     entry does not match suffixed payloads. See
+     Version Matching
+   - Among globs, the first matching entry in the file wins; exact entries
+     always win over globs
+   - A malformed pattern, or one not scoped to a `major.minor.patch-` prefix
+     (e.g. `4.20.*`), makes the operator fail at startup with an
+     `invalid version pattern` error instead of silently ignoring the override
 
 2. **Image Pull Failures**
    - Verify image exists and is accessible
@@ -7038,6 +7325,9 @@ spec:
 
 Scaling a NodePool down will remove Nodes from the hosted cluster.
 
+To choose which Nodes are removed when you lower the replica count without scaling to zero, see
+Targeted Machine deletion during NodePool scale-down.
+
 ### Scaling To Zero
 
 Node(s) can become stuck when removing all Nodes from a cluster (scaling NodePool(s) down to zero) because the Node(s) cannot be drained successfully from the cluster.
@@ -7500,6 +7790,451 @@ HyperShift creates a dedicated MachineHealthCheck (`<nodepool-name>-spot`) for e
 - Spot instances require **default** tenancy (dedicated tenancy is not supported)
 - `spot` options (e.g., `maxPrice`) can only be specified when `marketType` is `Spot`
 - Replacement instances are always Spot — if Spot capacity is unavailable, the replacement Machine will go `Failed` and the MachineHealthCheck will continue to retry remediation
+
+
+---
+
+## Source: docs/content/how-to/automated-machine-management/targeted-machine-deletion.md
+
+---
+title: Targeted Machine deletion during NodePool scale-down
+---
+
+# Targeted Machine deletion during NodePool scale-down
+
+When you lower `spec.replicas` on a NodePool, Cluster API (CAPI) selects which Machines to delete. HyperShift does not
+set a deletion order on the MachineDeployment or MachineSet that backs a NodePool, so CAPI uses its default `Random`
+order. To choose the Machines that are removed, annotate them with `cluster.x-k8s.io/delete-machine` on the management
+cluster before you lower `spec.replicas`.
+
+This page covers removing specific Nodes while the NodePool keeps running at a lower replica count. It is not the
+Scaling down data plane to Zero procedure, which annotates every Machine with
+`machine.cluster.x-k8s.io/exclude-node-draining=` and scales all NodePools to zero. The two annotations have different
+effects and are not interchangeable:
+
+| Annotation | Effect |
+|------------|--------|
+| `cluster.x-k8s.io/delete-machine` | Gives the Machine priority for deletion when its MachineSet scales down. It does not delete the Machine on its own and does not change how the Node is drained. |
+| `machine.cluster.x-k8s.io/exclude-node-draining` | Skips draining the Node when the Machine is deleted. It does not affect which Machine is selected for deletion. |
+
+## How the annotation works
+
+- The CAPI MachineSet controller only checks whether the `cluster.x-k8s.io/delete-machine` key is present in the
+  Machine's annotations. The value is ignored. This page uses `yes`, the value shown in the Cluster API
+  `MachineSetDeletionOrder` API documentation.
+- Set it as an annotation on the Machine object. The controller does not read labels, so a label with the same key has
+  no effect.
+- In Cluster API v1.9.0 and later, when the MachineSet has more Machines than its desired replicas, annotated Machines
+  are deleted first under every MachineSet deletion order (`Random`, `Newest`, and `Oldest`). Only Machines that are
+  already being deleted rank higher. Earlier versions behave differently. See Limitations.
+- Deleting a selected Machine follows the normal Machine deletion process. The Node is drained and the NodePool's
+  `nodeDrainTimeout` and `nodeVolumeDetachTimeout` apply. See NodePool lifecycle.
+
+For the upstream description, see the `cluster.x-k8s.io/delete-machine` entry in the Cluster API book's
+Labels and Annotations reference.
+
+## Prerequisites
+
+- Access to the management cluster (where the HyperShift Operator runs), with permission to read and annotate
+  `machines.cluster.x-k8s.io` and read `machinesets.cluster.x-k8s.io` in the hosted control plane namespace, and to
+  read and scale the NodePool in the HostedCluster namespace. Machine objects are in the hosted control plane namespace
+  on the management cluster, not in the hosted cluster. If you do not have management cluster access, this procedure is
+  not available to you.
+- A kubeconfig for the hosted cluster with permission to list Nodes. The Node checks in this procedure run against the
+  hosted cluster.
+- The NodePool sets `spec.replicas`. NodePools that set `spec.autoScaling` are out of scope because their replica count
+  is managed by the cluster autoscaler, and the NodePool API does not allow both fields to be set.
+- The NodePool's Nodes are backed by CAPI Machines. NodePools on the `None` platform, and IBM Cloud NodePools that use
+  the `UPI` provider type, have no Machines, so this procedure does not apply to them.
+- The NodePool is not paused with `spec.pausedUntil`. While the NodePool is paused, the NodePool controller ignores
+  changes to it, including a new replica count.
+- The `jq` command-line JSON processor, which the annotation and Machine count checks on this page use.
+
+Run all commands on this page against the management cluster unless a step says otherwise.
+
+Set the following variables. The hosted control plane namespace is `<hosted_cluster_namespace>-<hosted_cluster_name>`,
+with any `.` in the HostedCluster name replaced by `-`.
+
+```bash
+export HC_NAMESPACE=<hosted_cluster_namespace>
+export HC_NAME=<hosted_cluster_name>
+export NODEPOOL_NAME=<nodepool_name>
+export HCP_NAMESPACE="${HC_NAMESPACE}-${HC_NAME//./-}"
+```
+
+## Procedure
+
+### 1. Confirm that the NodePool is stable
+
+Check the NodePool's replica count and confirm that `spec.autoScaling` is not set. The output must show a replica
+count and an empty `autoScaling=` value:
+
+```bash
+oc get nodepool -n "${HC_NAMESPACE}" "${NODEPOOL_NAME}" \
+  -o jsonpath='replicas={.spec.replicas} autoScaling={.spec.autoScaling}{"\n"}'
+```
+
+Note the `replicas` value. It is the NodePool's desired replica count, and it must not change until you scale down in
+step 4. The checks in step 3 and step 4 compare the NodePool's `spec.replicas` with this
+value. If another actor, such as another user or an automation tool, changes it during the procedure, stop and start
+again from step 1.
+
+Check that no rollout is in progress or has failed and that the NodePool conditions are current. The output must show
+the NodePool `generation` and the `UpdatingVersion`, `UpdatingConfig`, and `UpdatingPlatformMachineTemplate`
+conditions. None of these conditions can be `True`, and each condition's `observedGeneration` must equal `generation`.
+A condition that is missing, or whose `observedGeneration` differs from `generation`, has not been updated for the
+current NodePool spec, so do not continue until it is. If `UpdatingVersion` or `UpdatingConfig` has the reason
+`InplaceUpgradeFailed`, an `InPlace` rollout failed on a Node and has not completed, even though the condition is
+`False` and current. Its `message` names the Node. Do not continue until the failed rollout is resolved:
+
+```bash
+oc get nodepool -n "${HC_NAMESPACE}" "${NODEPOOL_NAME}" \
+  -o jsonpath='generation={.metadata.generation}{"\n"}{range .status.conditions[*]}{.type}={.status} reason={.reason} observedGeneration={.observedGeneration} message={.message}{"\n"}{end}' \
+  | grep -E '^(generation|Updating)'
+```
+
+List the MachineSets in the hosted control plane namespace. Exactly one MachineSet for your NodePool should have a
+non-zero `REPLICAS` value. The `NODEPOOL` column shows `<hosted_cluster_namespace>/<nodepool_name>`. The `ACTUAL`,
+`GENERATION`, and `OBSERVED` columns are used by the Machine count checks in step 3 and
+step 4.
+
+```bash
+oc get machinesets.cluster.x-k8s.io -n "${HCP_NAMESPACE}" \
+  -o custom-columns='NAME:.metadata.name,NODEPOOL:.spec.template.metadata.annotations.hypershift\.openshift\.io/nodePool,REPLICAS:.spec.replicas,ACTUAL:.status.replicas,GENERATION:.metadata.generation,OBSERVED:.status.observedGeneration'
+```
+
+Wait until any rollout has completed before you continue. While a NodePool with the `Replace` upgrade type is rolling
+out, its MachineDeployment has more than one MachineSet with Machines, and a scale-down is not guaranteed to reduce the
+MachineSet that contains the annotated Machine. With the `OnDelete` strategy, the rollout only completes as the old
+Machines are deleted, so this procedure is not available until all old Machines are gone. See
+NodePool Rollouts for how to monitor a rollout.
+
+### 2. Identify the Machine to delete
+
+List the Machines with their NodePool, Node name, phase, and deletion timestamp:
+
+```bash
+oc get machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" \
+  -o custom-columns='NAME:.metadata.name,NODEPOOL:.metadata.annotations.hypershift\.openshift\.io/nodePool,NODE:.status.nodeRef.name,PHASE:.status.phase,DELETING:.metadata.deletionTimestamp'
+```
+
+Find the row whose `NODE` value is the hosted cluster Node that you want to remove, and whose `NODEPOOL` value is
+`<hosted_cluster_namespace>/<nodepool_name>`. Note the Machine name.
+
+Check that no Machine of the same NodePool has a value in the `DELETING` column. A Machine that is already being deleted
+still counts toward the MachineSet's replicas and is always selected first. A scale-down could therefore be satisfied by
+that Machine instead of the one you annotate. Wait for any such Machine to be removed before you continue.
+
+Also check that the other Machines of the NodePool are healthy. Unhealthy Machines are also preferred for deletion, and
+in Cluster API versions earlier than v1.9.0 they have the same priority as annotated Machines under the `Random` order.
+Cluster API treats a Machine as unhealthy if it has no Node, if its Node's `Ready` condition is `False`, or if the Node
+reports memory, disk, or PID pressure. Cluster API v1.7.4 and later also treat a Machine as unhealthy if a
+MachineHealthCheck has set the Machine's `HealthCheckSucceeded` condition to `False`.
+
+In the Machine list above, check that each Machine of the NodePool that you will keep has a value in the `NODE` column.
+Then run the following command against the hosted cluster. For each of those Nodes, `READY` must be `True` and the three
+pressure columns must be `False`:
+
+```bash
+oc --kubeconfig <hosted_cluster_kubeconfig> get nodes \
+  -o custom-columns='NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEMORY_PRESSURE:.status.conditions[?(@.type=="MemoryPressure")].status,DISK_PRESSURE:.status.conditions[?(@.type=="DiskPressure")].status,PID_PRESSURE:.status.conditions[?(@.type=="PIDPressure")].status'
+```
+
+If the Cluster API version that manages your hosted cluster might be earlier than v1.9.0 (see
+Limitations), or you are not sure, also check the Machines that you will keep on the management cluster.
+In those versions, Cluster API also treats a Machine as unhealthy if its `failureReason` or `failureMessage` is set
+(the check remains through v1.10 and is removed in v1.11.0; from v1.9.0, annotated Machines outrank unhealthy ones), and
+versions earlier than v1.7.4 also treat a `NodeHealthy` condition with the status `Unknown` as unhealthy. The following
+command reads the `v1beta1` API version, which reports these fields. It can print a warning such as
+`cluster.x-k8s.io/v1beta1 Machine is deprecated; use cluster.x-k8s.io/v1beta2 Machine`, which you can ignore:
+
+```bash
+oc get machines.v1beta1.cluster.x-k8s.io -n "${HCP_NAMESPACE}" \
+  -o custom-columns='NAME:.metadata.name,NODEPOOL:.metadata.annotations.hypershift\.openshift\.io/nodePool,NODE:.status.nodeRef.name,FAILURE_REASON:.status.failureReason,FAILURE_MESSAGE:.status.failureMessage,NODE_HEALTHY:.status.conditions[?(@.type=="NodeHealthy")].status,HEALTH_CHECK:.status.conditions[?(@.type=="HealthCheckSucceeded")].status,DELETING:.metadata.deletionTimestamp'
+```
+
+For each Machine of the NodePool that you will keep: `NODE` must have a value; `FAILURE_REASON`, `FAILURE_MESSAGE`, and
+`DELETING` must be `<none>`; `NODE_HEALTHY` must be `True`; and `HEALTH_CHECK` must not be `False`.
+
+If any Machine that you will keep fails these checks, do not continue. If it is being deleted, wait until it is gone.
+If it is unhealthy, wait until it recovers or, if `spec.management.autoRepair` is enabled on the NodePool, until it is
+replaced. If it does not recover, fix that Machine or its Node first. Then repeat the checks in this step.
+
+### 3. Annotate the Machines
+
+Before you annotate, check which Machines of the NodePool already have the `cluster.x-k8s.io/delete-machine`
+annotation, for example from an earlier operation. The following inventory command prints each Machine of the NodePool
+and whether the annotation key is `present` or `absent`. The output must list every Machine of the NodePool. If it
+prints nothing, check the `HC_NAMESPACE`, `NODEPOOL_NAME`, and `HCP_NAMESPACE` variables:
+
+```bash
+oc get machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" -o json \
+  | jq -r --arg nodepool "${HC_NAMESPACE}/${NODEPOOL_NAME}" '
+      .items[]
+      | (.metadata.annotations // {}) as $annotations
+      | select($annotations["hypershift.openshift.io/nodePool"] == $nodepool)
+      | [.metadata.name,
+         (if ($annotations | has("cluster.x-k8s.io/delete-machine")) then "present" else "absent" end)]
+      | @tsv'
+```
+
+The command checks whether the key exists instead of reading its value, because Cluster API prioritizes a Machine
+whenever the key is present, whatever its value, including an empty value or `no`. Do not use a `custom-columns`
+listing for this check: it prints `<none>` both when the annotation is absent and when its value is the literal string
+`<none>`.
+
+If a Machine that you will keep shows `present`, find out why before you continue. Remove the annotation,
+as shown in Cleanup, only if it is left over from an operation that is no longer in progress. If you cannot
+determine why it was set, stop: removing it could interfere with another operation, and keeping it could cause that
+Machine to be deleted instead of a Machine that you want to remove. After you remove a leftover annotation from a
+Machine that you will keep, run the inventory command again, and use its new output, not the earlier one, for the
+checks below that must pass before you annotate any Machine.
+
+Immediately before you annotate any Machine, confirm that no scale-down is pending and that every Machine is accounted
+for. The MachineSet controller reconciles a MachineSet when one of its Machines changes, including when you add an
+annotation. Each time, it lists the Machines that match its selector, and if there are more of them than its desired
+replicas, it selects as many Machines as exceed the desired replicas and deletes them. Annotated Machines are selected
+first. If a scale-down is already pending when you annotate a Machine, for example because another actor lowered the
+replica count and the controller has not yet selected a Machine, the controller can select the Machine that you
+annotated for that scale-down. The checks in step 4 run after you annotate and cannot undo that selection.
+
+Run the NodePool and MachineSet commands from step 1 again, and count the
+Machines of the NodePool. Replace `<active_machineset_name>` with the name of the MachineSet for your NodePool that has
+a non-zero `REPLICAS` value:
+
+```bash
+oc get machinesets.cluster.x-k8s.io,machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" -o json \
+  | jq -r --arg nodepool "${HC_NAMESPACE}/${NODEPOOL_NAME}" --arg machineset "<active_machineset_name>" '
+      def controlled_by($uid): any(.metadata.ownerReferences[]?; .controller == true and .kind == "MachineSet" and .uid == $uid);
+      def selected($labels): (.metadata.labels // {}) as $l | all($labels | to_entries[]; $l[.key] == .value);
+      ([.items[] | select(.kind == "MachineSet" and .metadata.name == $machineset)]
+        | if length == 1 then .[0] else error("MachineSet \($machineset) not found") end) as $active
+      | ($active
+        | reduce (.spec.selector.matchExpressions // [])[] as $e
+            ((.spec.selector.matchLabels // {}) + {"cluster.x-k8s.io/cluster-name": .spec.clusterName};
+             if $e.operator == "In" and ($e.values | length) == 1 then . + {($e.key): $e.values[0]}
+             else error("unsupported MachineSet selector expression for \($e.key)") end)) as $selector
+      | .items |= map(select(.kind == "Machine"))
+      | [.items[] | select(any(.metadata.ownerReferences[]?; .controller == true and .kind == "MachineSet" and .name == $machineset and .uid != $active.metadata.uid)) | .metadata.name] as $stale
+      | if $stale != [] then error("stale owner reference to MachineSet \($machineset) on Machines: \($stale | join(", "))") else . end
+      | (.items | map(select((.metadata.annotations // {}) | has("hypershift.openshift.io/nodePool") | not)) | length) as $unannotated
+      | (.items | map(select(controlled_by($active.metadata.uid))) | length) as $owned
+      | (.items | map(select(controlled_by($active.metadata.uid) and (selected($selector) | not))) | length) as $unselected
+      | (.items | map(select(any(.metadata.ownerReferences[]?; .controller == true) | not)) | length) as $ownerless
+      | [.items[] | select((.metadata.annotations // {})["hypershift.openshift.io/nodePool"] == $nodepool)]
+      | (map(select(.metadata.deletionTimestamp != null)) | length) as $deleting
+      | (map(select(controlled_by($active.metadata.uid) | not)) | length) as $notowned
+      | "machines=\(length) deleting=\($deleting) not_owned=\($notowned) owned=\($owned) unselected=\($unselected) ownerless=\($ownerless) unannotated=\($unannotated)"'
+```
+
+In the MachineSet listing, `ACTUAL` (`status.replicas`) is the number of Machines that the MachineSet controller counted
+in the most recent reconciliation that updated the MachineSet status, including Machines that are being deleted. It is
+the same set of Machines that the controller uses to decide how many Machines to delete. `OBSERVED`
+(`status.observedGeneration`) equal to `GENERATION` shows that the controller has processed the current MachineSet spec.
+The `machines` count comes from the `hypershift.openshift.io/nodePool` annotation, so if `machines` differs from
+`ACTUAL`, either the MachineSet status is not up to date yet, or the MachineSet counts a Machine that does not have your
+NodePool's annotation value or does not count a Machine that has it. HyperShift creates the MachineSets in the hosted
+control plane namespace from NodePools, directly for the `InPlace` upgrade type or through a MachineDeployment for the
+`Replace` upgrade type, and their Machine templates carry this annotation, so every Machine in that namespace should
+have it. `unannotated` counts the Machines in the namespace that do not, which the other counts cannot attribute to a
+NodePool. The MachineSet controller sets itself as the controlling owner of each Machine that it creates or adopts, and
+`not_owned` counts the Machines of your NodePool whose controlling owner is not the active MachineSet. When `not_owned`
+is `0` and `machines` equals `ACTUAL`, the Machines of your NodePool are exactly the Machines that the MachineSet
+counted in its most recent status update.
+
+Because `ACTUAL` comes from the last status update, the command also checks the current Machines directly. `owned`
+counts the Machines in the namespace whose controlling owner is the active MachineSet, whatever their annotations, and
+`ownerless` counts the Machines that have no controlling owner. The MachineSet controller lists Machines by its label
+selector, ignores Machines that another owner controls, and adopts matching Machines that have no controlling owner,
+so a Machine that `ownerless` counts could be added to the MachineSet the next time that the controller reconciles it,
+for example after you annotate a Machine or scale down.
+
+The MachineSet controller identifies the Machines that it controls by the UID in their controlling owner reference, not
+by the MachineSet name, so `owned` and `not_owned` compare that UID with the active MachineSet's `metadata.uid`. A
+controlling owner reference that has the active MachineSet's name and a different UID refers to a MachineSet that no
+longer exists, such as one that was deleted and recreated with the same name. The controller does not count, delete, or
+adopt a Machine with such a reference, and the command stops with an error that names each one.
+
+The MachineSet controller also does not count or delete a Machine that it controls but that does not match its
+selector. `unselected` counts the Machines that `owned` counts and whose labels do not match the active MachineSet's
+selector. The controller lists Machines by the labels in the MachineSet's `spec.selector.matchLabels`, the
+`cluster.x-k8s.io/cluster-name` label with the MachineSet's `spec.clusterName` value, and each
+`spec.selector.matchExpressions` entry that uses the `In` operator with one value. The controller cannot list Machines
+for a selector with any other `matchExpressions` entry, so the command stops with an error for one, as it does when it
+cannot find the active MachineSet. When `unselected` and `ownerless` are `0`, the Machines that `owned` counts are
+exactly the Machines that the MachineSet controller counts and selects from when it reconciles the MachineSet, including
+after you annotate a Machine or scale down.
+
+None of these counts depend on the `cluster.x-k8s.io/delete-machine` annotation. `unannotated` counts the Machines
+that do not have the `hypershift.openshift.io/nodePool` annotation. The command prints the same counts before and after
+you annotate, and only the inventory command checks the `cluster.x-k8s.io/delete-machine` annotation.
+
+Annotate a Machine only if all of the following are true:
+
+- The NodePool's `spec.replicas` is still the value that you noted in step 1.
+- The step 1 checks still pass: `autoScaling` is empty, all three `Updating` conditions are present and not `True`,
+  each condition's `observedGeneration` equals the NodePool `generation`, and neither `UpdatingVersion` nor
+  `UpdatingConfig` has the reason `InplaceUpgradeFailed`.
+- Exactly one MachineSet for your NodePool has a non-zero `REPLICAS` value, and every other MachineSet for your
+  NodePool shows `0` in both `REPLICAS` and `ACTUAL`.
+- For that MachineSet, `OBSERVED` equals `GENERATION`.
+- The NodePool's `spec.replicas`, that MachineSet's `REPLICAS` and `ACTUAL` values, `machines`, and `owned` are all
+  equal.
+- `deleting` is `0`.
+- `not_owned` is `0`.
+- `unselected` is `0`.
+- `ownerless` is `0`.
+- `unannotated` is `0`.
+- The inventory command shows `absent` for every Machine of the NodePool that you will keep.
+
+You have not annotated any Machine yet, so do not expect `present` for the Machines that you will remove. One of them
+shows `present` only if the annotation is left over from an earlier operation, as described above, or you set it in an
+earlier attempt at this procedure.
+
+If any of these checks fails, or the count command prints an error instead of the counts, do not annotate any Machine.
+If the NodePool's `spec.replicas` is no longer the value that you noted in step 1, another actor changed the desired
+replica count. Find out why, and start again from step 1 after that change is complete. If another check fails, wait
+until the NodePool and its MachineSet finish reconciling, and then start again from step 1. If `unselected`,
+`ownerless`, or `unannotated` stays above `0`, or the command keeps reporting a stale owner reference, find out why
+before you continue.
+
+If all of these checks pass, annotate each Machine that you want to remove and that does not already have the
+annotation:
+
+```bash
+oc annotate machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" <machine_name> \
+  cluster.x-k8s.io/delete-machine=yes
+```
+
+Run the inventory command again. It must show `present` for exactly the Machines that you will remove and `absent` for
+every other Machine of the NodePool. Step 4 repeats this check, the Machine count checks, and the Machine and Node
+health checks in step 2 immediately before you scale down.
+
+!!! important
+
+    Annotate the Machines before you lower the replica count. As soon as the MachineSet has more Machines than its
+    desired replicas, the MachineSet controller selects Machines and starts deleting them. Annotating a Machine after
+    that does not cancel deletions that have already started.
+
+### 4. Scale down the NodePool
+
+Immediately before you scale down, confirm that the NodePool is not already adding or removing Machines, that every
+Machine is accounted for, and that exactly the Machines that you will remove have the annotation. When its desired
+replicas drop, the MachineSet controller selects for deletion as many Machines as exceed the desired replicas, and
+Machines that are already being deleted count toward that number. If the actual Machines do not match the desired
+replicas, the scale-down might not remove exactly the Machines that you annotated.
+
+Run the NodePool and MachineSet commands from step 1, and the count command
+and the inventory command from step 3, again. Replace `<active_machineset_name>` in the
+count command as in step 3. Also repeat the Machine and Node health checks in
+step 2.
+
+Continue only if all of the following are true:
+
+- The NodePool's `spec.replicas` is still the value that you noted in step 1.
+- The step 1 checks still pass: `autoScaling` is empty, all three `Updating` conditions are present and not `True`,
+  each condition's `observedGeneration` equals the NodePool `generation`, and neither `UpdatingVersion` nor
+  `UpdatingConfig` has the reason `InplaceUpgradeFailed`.
+- Exactly one MachineSet for your NodePool has a non-zero `REPLICAS` value, and every other MachineSet for your
+  NodePool shows `0` in both `REPLICAS` and `ACTUAL`.
+- For that MachineSet, `OBSERVED` equals `GENERATION`.
+- The NodePool's `spec.replicas`, that MachineSet's `REPLICAS` and `ACTUAL` values, `machines`, and `owned` are all
+  equal.
+- `deleting` is `0`.
+- `not_owned` is `0`.
+- `unselected` is `0`.
+- `ownerless` is `0`.
+- `unannotated` is `0`.
+- The inventory command shows `present` for exactly the Machines that you will remove and `absent` for every other
+  Machine of the NodePool.
+- Every Machine of the NodePool that you will keep still passes the Machine and Node health checks in step 2.
+
+If any of these checks fails, or the count command prints an error instead of the counts, stop. Do not scale down while
+a count differs, a Machine is being deleted, or you cannot tell which MachineSet a Machine belongs to. Annotations that
+you already set stay in place. If you do not continue the procedure, remove them as shown in Cleanup.
+
+- If the NodePool's `spec.replicas` is no longer the value that you noted in step 1, another actor changed the desired
+  replica count while your annotations were in place. If the count was lowered, the MachineSet controller might
+  already have selected an annotated Machine for deletion. Check the `DELETING` column as shown in
+  Verification. Find out why the count changed, and start again from step 1 after that change is
+  complete.
+- If another check fails, wait until the NodePool and its MachineSet finish reconciling, and then start again from
+  step 1. If `unselected`, `ownerless`, or `unannotated` stays above `0`, or the command keeps reporting a stale owner
+  reference, find out why before you continue.
+
+Lower `spec.replicas` on the NodePool by the number of Machines of your NodePool that have the annotation:
+
+```bash
+oc scale nodepool/"${NODEPOOL_NAME}" -n "${HC_NAMESPACE}" --replicas=<new_replica_count>
+```
+
+Scale the NodePool, not the MachineDeployment or MachineSet. The NodePool controller sets the replica count of the
+MachineDeployment or MachineSet from `NodePool.spec.replicas` and overwrites changes made to those objects directly.
+
+## Verification
+
+Check the Machines in the hosted control plane namespace. The annotated Machine gets a deletion timestamp, its Node is
+drained, and the Machine is then removed:
+
+```bash
+oc get machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" \
+  -o custom-columns='NAME:.metadata.name,NODEPOOL:.metadata.annotations.hypershift\.openshift\.io/nodePool,NODE:.status.nodeRef.name,PHASE:.status.phase,DELETING:.metadata.deletionTimestamp'
+```
+
+Confirm that the Machine with a value in the `DELETING` column is the one that you annotated. If a different Machine of
+the NodePool is being deleted instead, for example because automatic repair started deleting an unhealthy Machine, that
+Machine satisfied the scale-down. The annotated Machine keeps its annotation. See Cleanup.
+
+After the Machine is removed, its Node is normally no longer listed in the hosted cluster:
+
+```bash
+oc --kubeconfig <hosted_cluster_kubeconfig> get nodes
+```
+
+The NodePool's `Desired Nodes` and `Current Nodes` columns show the new replica count:
+
+```bash
+oc get nodepool -n "${HC_NAMESPACE}" "${NODEPOOL_NAME}"
+```
+
+If the Machine stays in the `Deleting` phase, the Node drain or volume detachment might be blocked, for example by a
+PodDisruptionBudget. See NodePool lifecycle for the `nodeDrainTimeout` and
+`nodeVolumeDetachTimeout` fields.
+
+## Cleanup
+
+An annotated Machine that is not deleted keeps its annotation and is preferred for deletion the next time its MachineSet
+scales down. This happens if you annotated more Machines than you removed, or if you annotated a Machine and did not
+scale down.
+
+To find the Machines of the NodePool that still have the annotation, run the inventory command from
+step 3. Machines that show `present` still have it.
+
+Remove the annotation from any Machine that you want to keep, if you set the annotation yourself or have confirmed that
+it is left over from an operation that is no longer in progress:
+
+```bash
+oc annotate machines.cluster.x-k8s.io -n "${HCP_NAMESPACE}" <machine_name> \
+  cluster.x-k8s.io/delete-machine-
+```
+
+## Limitations
+
+- The annotation only influences which Machines are deleted when a MachineSet scales down. It does not create a
+  scale-down. If you delete a Machine directly without lowering `spec.replicas`, the MachineSet creates a replacement
+  Machine.
+- If you lower `spec.replicas` by more than the number of annotated Machines, the remaining Machines are selected by
+  the default `Random` order, which prefers unhealthy Machines first. If you annotate more Machines than you remove,
+  the controller decides which of the annotated Machines are deleted.
+- The annotation does not skip draining. Use the NodePool's `nodeDrainTimeout` and `nodeVolumeDetachTimeout` fields to
+  bound how long a deletion can wait.
+- The deletion priority is implemented by the Cluster API MachineSet controller that HyperShift runs for each hosted
+  cluster, not by a HyperShift API. The priority described on this page matches Cluster API v1.9.0 and later. In the
+  openshift/cluster-api repository, it is present in the `release-4.19` and
+  later branches. In earlier versions, the default `Random` order gave annotated Machines the same priority as unhealthy
+  Machines, so an unhealthy Machine in the same MachineSet could be deleted instead of an annotated one. If you are not
+  sure which version manages your hosted cluster, make sure that the other Machines of the NodePool are healthy before
+  you scale down, as described in step 2.
 
 
 ---
@@ -11175,13 +11910,12 @@ If you are reusing IAM resources, rerun IAM creation with `--enable-karpenter` a
 
 ## Install the HyperShift Operator with AutoNode Support
 
-Azure AutoNode requires the standalone Karpenter operator and the management cluster `TechPreviewNoUpgrade` feature set:
+Azure AutoNode requires the standalone Karpenter operator:
 
 ```bash
 hypershift install \
     --pull-secret "${PULL_SECRET}" \
     --limit-crd-install Azure \
-    --tech-preview-no-upgrade \
     --enable-standalone-karpenter-operator
 ```
 
@@ -14310,6 +15044,37 @@ By running the above command on a completed migration you will get an output suc
 }
 ```
 
+### Monitoring Migration Progress
+
+The HyperShift operator exposes the migration status as Prometheus metrics on its metrics endpoint. The metrics are collected from the `capi-migration-status` ConfigMap described above:
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `hypershift_capi_migration_total_crds` | Gauge | Total number of CAPI CRDs configured for storage version migration. |
+| `hypershift_capi_migration_migrated_crds` | Gauge | Number of CAPI CRDs that have completed storage version migration. |
+| `hypershift_capi_migration_collector_success` | Gauge | Whether the migration metrics collector was able to collect metrics successfully. `1` for success, `0` for failure. |
+
+The migration is complete when `hypershift_capi_migration_total_crds` is greater than `0`, `hypershift_capi_migration_migrated_crds` equals `hypershift_capi_migration_total_crds`, `hypershift_capi_migration_collector_success` is `1`, and the `Degraded` condition in the `capi-migration-status` ConfigMap is `False` — the migrated count alone does not reflect reconcile errors.
+
+Note that the migrated count is never reset: if a CAPI CRD's generation changes (e.g. the CRD is edited), the count remains at total and `MigrationComplete` stays `True` until that CRD has re-reconciled successfully. A fresh `Degraded=False` on the ConfigMap confirms the latest reconcile cycle succeeded.
+
+!!! note
+
+    When the operator is installed with `--disable-capi-migration`, the CRD migrator is not started and these metrics are not registered at all. Their absence from the metrics endpoint is therefore expected in that case — it does not indicate a collector failure (`hypershift_capi_migration_collector_success` = `0`), and no completion value will ever appear while migration is disabled.
+
+The HyperShift operator installation also ships cluster-level Prometheus recording rules that aggregate these metrics across operator replicas:
+
+```yaml
+- record: cluster:hypershift_capi_migration_total_crds:max
+  expr: max(hypershift_capi_migration_total_crds)
+- record: cluster:hypershift_capi_migration_migrated_crds:max
+  expr: max(hypershift_capi_migration_migrated_crds)
+- record: cluster:hypershift_capi_migration_collector_success:min
+  expr: min(hypershift_capi_migration_collector_success)
+```
+
+These recording rules allow monitoring migration progress at the management cluster level, for example to gate environment promotion waves during staged rollouts.
+
 
 ### 3. Re-install on an already migrated cluster
 
@@ -14944,8 +15709,10 @@ HyperShift uses GitHub Actions for lightweight CI checks that run on every pull 
 
 All GHA workflows follow a **caller + reusable** pattern:
 
-- **Caller workflow** (e.g., `lint.yaml`) — defines triggers (`pull_request`, branch filters) and delegates to a reusable workflow pinned at `@main`.
+- **Caller workflow** (e.g., `lint.yaml`) — defines triggers (`pull_request`, branch filters) and delegates to a reusable workflow.
 - **Reusable workflow** (e.g., `lint-reusable.yaml`) — contains the actual job steps. Triggered via `workflow_call` and optionally on `push` to `main` for post-merge runs.
+
+Callers normally reference the reusable workflow as `owner/repo/.github/workflows/<name>-reusable.yaml@main`. `test.yaml` is the documented exception: it references `./.github/workflows/test-reusable.yaml` so a pull request runs the reusable workflow from its own commit, which is the only way to rehearse a change to it before merging. Note that the unit-test shards still only run when the pull request changes files outside `docs/` and `.github/`, so a pull request that touches only the reusable workflow exercises the workflow structure and the no-tests coverage path, not the Go tests themselves. Changes under `contrib/` do run the shards, because `contrib/` holds executable code that the `other` shard tests.
 
 ```mermaid
 flowchart LR
@@ -14963,13 +15730,14 @@ This pattern provides:
 
 - ✅ **Consistency** — all PR and push workflows share the same job definitions.
 - 🔧 **Maintainability** — job logic is defined once in the reusable workflow and updated in a single place.
-- 🔒 **Security** — callers pin reusable workflows to `@main`, reducing the risk of PRs altering reusable job logic. Caller workflows are protected by branch protection rules and CODEOWNERS.
+- 📊 **Coverage reporting** — the unit-test reusable publishes one coverage profile per shard and uploads a single merged report per commit once every shard has succeeded, so Codecov computes its statuses on the complete test run instead of on a partial one.
+- 🔒 **Security** — callers reference reusable workflows from `@main`, reducing the risk of a pull request altering reusable job logic. Caller workflows are protected by branch protection rules and CODEOWNERS. `test.yaml` is the documented exception: pull requests from forks never receive repository secrets, but same-repository pull requests do receive them through `secrets: inherit`, so for those the reusable now resolves from the pull request commit. That is why the exception is scoped to `test.yaml` — whose jobs request only `contents: read` — instead of being applied across the workflow set.
 
 ## 📋 Workflows
 
 The PR validation workflows run on self-hosted ARC runners. Most target `main` and `release-4.22`; only the OCP and vanilla Kubernetes envtest workflows also target `release-5.0`.
 
-Pull request callers resolve their reusable workflows from `main`, while post-merge runs use the reusable workflow stored on the pushed branch. Keep branch-local matrices synchronized with `main`; `release-5.0` envtests must include Kubernetes 1.36 for consistent pull request and post-merge coverage.
+Pull request callers resolve their reusable workflows from `main`, while post-merge runs use the reusable workflow stored on the pushed branch. `test.yaml` is the exception: it references the reusable workflow locally, so a pull request runs the version from its own commit and a change to `test-reusable.yaml` can be rehearsed before merging. Keep branch-local matrices synchronized with `main`; `release-5.0` envtests must include Kubernetes 1.36 for consistent pull request and post-merge coverage.
 
 ### 🧹 Code Quality
 
@@ -14985,7 +15753,7 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 
 | Caller | Reusable | Purpose |
 |--------|----------|---------|
-| `test.yaml` | `test-reusable.yaml` | Unit tests with race detection and Codecov upload |
+| `test.yaml` | `test-reusable.yaml` (local reference) | Unit tests with race detection and Codecov upload |
 | `envtest-ocp.yaml` | `envtest-ocp-reusable.yaml` | CRD validation tests against OpenShift k8s versions |
 | `envtest-kube.yaml` | `envtest-kube-reusable.yaml` | CRD validation tests against vanilla k8s versions |
 
@@ -15004,12 +15772,15 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 |--------|----------|---------|
 | `cpo-container-sync.yaml` | `cpo-container-sync-reusable.yaml` | Validate CPO container image references are in sync |
 | `dependabot-commit-fix.yaml` | `dependabot-commit-fix-reusable.yaml` | Rewrite dependabot commit messages to pass gitlint |
+| `dependabot-pr-title.yaml` | `dependabot-pr-title-reusable.yaml` | Prefix official Dependabot PR titles with `NO-JIRA:` while preserving conventional commit messages |
 | `gocacheprog-test.yaml` | `gocacheprog-test-reusable.yaml` | Tests for the `contrib/ci/gocacheprog` build cache tool (path-filtered) |
 | `test-commit-layout.yaml` | `test-commit-layout-reusable.yaml` | Tests for the `skills/restructure-commits` layout tool and ownership generator (path-filtered) |
 | `validate-cpo-overrides.yaml` | — | Validate CPO override images contain the PRs claimed in the PR description |
 
 !!! note
     The `sync-community-fork.yaml` workflow runs on push to `main` only (not on PRs) and does not use the reusable pattern. See Sync Community Fork for details.
+
+The Dependabot title workflow runs on PR creation, reopening, title edits, and new commits targeting `main` or `release-4.22`. It checks the PR author's login and numeric ID, reads the current title, and adds `NO-JIRA: ` only when absent. It updates PR metadata without checking out code or rewriting commits. Run its handler tests with `python3 -m unittest discover -s hack/ci -p 'test_dependabot_pr_title.py'` after installing PyYAML.
 
 ## ➕ Adding a New Workflow
 
@@ -16366,6 +17137,25 @@ Eventually(func(g Gomega) {
     expectReplicas(g, tc, key, want)
 }).WithContext(tc.Context).
     WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(Succeed())
+```
+
+A helper that polls internally follows the same rule: it calls `g.Eventually`
+on the caller's instance and makes its assertions inside the poll closure using
+the closure's own instance, so a failed poll retries instead of failing the
+spec:
+
+```go
+func eventuallyDeleteConfigMap(g Gomega, ctx context.Context, c crclient.Client, key crclient.ObjectKey) {
+    GinkgoHelper()
+    g.Eventually(func(pollG Gomega, pollCtx context.Context) {
+        err := c.Delete(pollCtx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}})
+        if apierrors.IsNotFound(err) {
+            return
+        }
+        pollG.Expect(err).NotTo(HaveOccurred(), "delete ConfigMap %s", key)
+    }).WithContext(ctx).
+        WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(Succeed())
+}
 ```
 
 Derive expected values from configuration when testing relationships between
@@ -27146,6 +27936,23 @@ key is later removed from the HCP, HyperShift removes it from the Service
 annotation; it does not restore the Service's former value. Labels whose keys
 are not managed by HyperShift are preserved.
 
+If neither HCP resource labels nor previously managed keys are present,
+HyperShift leaves the Service annotation untouched without logging a skip or
+emitting an Event, even if that native annotation is invalid.
+
+When labels need reconciliation and a Service's existing resource-label
+annotation is malformed or invalid,
+HyperShift leaves the Service unchanged, logs a warning identifying the Service
+and a short validation reason without annotation contents, and continues
+reconciling other Services. Failures to list or patch Services remain
+reconciliation errors.
+
+HyperShift also records a Warning Event with reason `InvalidGCPResourceLabels`
+on the affected Service in the hosted cluster. The Event includes the safe
+validation reason and annotation name, without annotation contents. Use
+`oc describe service <name> -n <namespace>` against the hosted cluster to view
+the Event and identify the annotation to correct.
+
 ### Resource Manager Tags
 
 Resource Manager tags are distinct from resource labels. Define the TagKeys and
@@ -28642,7 +29449,7 @@ oc get pods -n hypershift
 
 The GCP workload identity webhook mutates hosted cluster pods at admission time so containers can authenticate to Google Cloud through Workload Identity Federation (WIF). It uses annotations on a pod's Kubernetes `ServiceAccount` to decide whether and how to inject GCP credential configuration.
 
-In HyperShift, the webhook runs as a sidecar in the hosted cluster's `kube-apiserver` pod. The hosted cluster `MutatingWebhookConfiguration` points to `https://127.0.0.1:9443/mutate-v1-pod`, so admission calls are handled locally by the webhook sidecar in the same pod as the API server.
+In HyperShift, the webhook runs as a sidecar in the hosted cluster's `kube-apiserver` pod. The hosted cluster `MutatingWebhookConfiguration` points to `https://127.0.0.1:9443/mutate-v1-pod`, so admission calls are handled locally by the webhook sidecar in the same pod as the API server. The sidecar waits for the local `kube-apiserver` `/version` endpoint before it starts, because the webhook exits when its initial API discovery request fails and that request is rejected until the API server has applied its RBAC bootstrap roles.
 
 ## Webhook Configuration
 
@@ -30380,6 +31187,7 @@ It isn't necessary for the user defined in the kubeconfig used for the external 
 The user or service account used in the provided kubeconfig should have full permissions over the following resources:
 * `virtualmachines.kubevirt.io`
 * `virtualmachineinstances.kubevirt.io`
+* `virtualmachineinstancemigrations.kubevirt.io` (create only)
 * `virtualmachines.kubevirt.io/finalizers`
 * `datavolumes.cdi.kubevirt.io`
 * `services`
@@ -30414,6 +31222,12 @@ rules:
       - virtualmachineinstances
     verbs:
       - '*'
+  - apiGroups:
+      - kubevirt.io
+    resources:
+      - virtualmachineinstancemigrations
+    verbs:
+      - create
   - apiGroups:
       - cdi.kubevirt.io
     resources:
@@ -30475,6 +31289,12 @@ rules:
     verbs:
     - get
 ```
+
+Existing external-infrastructure installations must apply the updated Role in
+the namespace specified by `--infra-namespace` on the infrastructure cluster.
+Without the `virtualmachineinstancemigrations` permission, CAPK cannot create
+the migration object required to live-migrate worker VMs during an
+infrastructure-node drain.
 
 For full virt-launcher network isolation, also create a ClusterRole and ClusterRoleBinding
 to allow reading the infrastructure cluster's network configuration:
@@ -50361,6 +51181,14 @@ A failure here often means a software bug or a non-stable cluster.</p>
 <td><p>KubeVirtNodesLiveMigratable indicates if all nodes (VirtualMachines) of the kubevirt
 hosted cluster can be live migrated without experiencing a node restart</p>
 </td>
+</tr><tr><td><p>&#34;ManagementClusterResourcePressure&#34;</p></td>
+<td><p>ManagementClusterResourcePressure indicates whether any control plane pods
+are experiencing scheduling failures due to resource pressure on the
+management cluster (e.g., insufficient CPU, memory, or node capacity).
+<strong>True</strong> means one or more control plane pods cannot be scheduled.
+<strong>False</strong> means all control plane pods are scheduled or running.
+<strong>Unknown</strong> means the pod status could not be determined.</p>
+</td>
 </tr><tr><td><p>&#34;PlatformCredentialsFound&#34;</p></td>
 <td><p>PlatformCredentialsFound indicates that credentials required for the
 desired platform are valid.
@@ -54578,6 +55406,23 @@ SecretEncryptionStatus
 <p>secretEncryption tracks the state of secret encryption key rotation and re-encryption.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>installation,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStatus">
+InstallationStatus
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>installation tracks the progress of initial cluster provisioning.
+When omitted, the HyperShift operator has not yet computed installation
+progress for this cluster (for example, while an older HyperShift operator
+that does not populate this field is still running).</p>
+</td>
+</tr>
 </tbody>
 </table>
 ###HostedControlPlaneInitializationStatus { #hypershift.openshift.io/v1beta1.HostedControlPlaneInitializationStatus }
@@ -55880,25 +56725,6 @@ stream, it does not render a payload and reports PayloadGenerated=False.</p>
 </tr>
 <tr>
 <td>
-<code>rolloutGlobalConfig,omitzero</code></br>
-<em>
-<a href="#hypershift.openshift.io/v1beta1.ConfigMapReference">
-ConfigMapReference
-</a>
-</em>
-</td>
-<td>
-<em>(Optional)</em>
-<p>rolloutGlobalConfig references an IgnitionPayload-owned ConfigMap in the
-IgnitionPayload&rsquo;s namespace holding the rollout-relevant subset of the hosted
-cluster&rsquo;s global configuration, canonicalized and authored by the consumer. The
-content is read from the &ldquo;config&rdquo; key and feeds the rollout hash; a ConfigMap
-missing that key contributes nothing. When omitted, no global configuration
-contributes to the payload.</p>
-</td>
-</tr>
-<tr>
-<td>
 <code>additionalRolloutInputs</code></br>
 <em>
 string
@@ -55910,11 +56736,12 @@ string
 that are not otherwise captured by the referenced ConfigMaps. It is folded into the rollout
 hash only (never into configHash), so setting or changing it advances rolloutGeneration and
 rolls running nodes, while the payload bytes (and configHash) are unaffected. Use it to roll
-running nodes for a change the rollout hash would otherwise miss — typically an input that
-lives in a managementConfigMaps ConfigMap (which on its own only refreshes the payload for new
-nodes) but must also roll existing nodes, e.g. the API server endpoint identity (access mode,
-advertise address, port) carried in the apiserver-HAProxy config. It stays out of configHash
-so configHash remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
+running nodes for a change the rollout hash would otherwise miss: an input that lives in a
+managementConfigMaps ConfigMap (which on its own only refreshes the payload for new nodes),
+such as the API server endpoint identity carried in the apiserver-HAProxy config, or a change
+to the hosted cluster&rsquo;s global configuration, which reaches the payload through the control
+plane rather than through any referenced ConfigMap. It stays out of configHash so configHash
+remains the payload&rsquo;s byte identity. Must be printable ASCII with no whitespace
 so the rollout hash stays deterministic. When omitted, no out-of-band input contributes to the
 rollout hash.</p>
 </td>
@@ -56293,6 +57120,126 @@ signed by the cluster&rsquo;s root CA.</p>
 <p>Note: a cluster-admin in the hosted cluster can override the default ingress
 controller&rsquo;s certificate directly. That override takes precedence and the
 certificate referenced here is no longer served.</p>
+</td>
+</tr>
+</tbody>
+</table>
+###InstallationStage { #hypershift.openshift.io/v1beta1.InstallationStage }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStatus">InstallationStatus</a>)
+</p>
+<p>
+<p>InstallationStage describes the current phase of a HostedCluster during
+initial provisioning. The value progresses forward through the defined
+stages and never moves backward.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Value</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody><tr><td><p>&#34;APIServerAvailable&#34;</p></td>
+<td><p>InstallationStageAPIServerAvailable indicates that the Kubernetes API
+server is reachable and serving requests.</p>
+</td>
+</tr><tr><td><p>&#34;ControlPlaneProvisioning&#34;</p></td>
+<td><p>InstallationStageControlPlaneProvisioning indicates that control plane
+components are being created and started.</p>
+</td>
+</tr><tr><td><p>&#34;InfrastructureReady&#34;</p></td>
+<td><p>InstallationStageInfrastructureReady indicates that infrastructure
+prerequisites (networking, DNS, load balancers) are available.</p>
+</td>
+</tr><tr><td><p>&#34;Initializing&#34;</p></td>
+<td><p>InstallationStageInitializing indicates the cluster has been created
+but no control plane components have started yet.</p>
+</td>
+</tr><tr><td><p>&#34;InstallationComplete&#34;</p></td>
+<td><p>InstallationStageInstallationComplete indicates that the cluster
+installation has completed successfully.</p>
+</td>
+</tr><tr><td><p>&#34;WaitingForOperators&#34;</p></td>
+<td><p>InstallationStageWaitingForOperators indicates that the hosted control
+plane KubeConfig is available and the cluster is waiting for the
+ClusterVersion to report all operators as available.</p>
+</td>
+</tr><tr><td><p>&#34;WorkerAvailable&#34;</p></td>
+<td><p>InstallationStageWorkerAvailable indicates that at least one worker
+node has joined the cluster and is healthy.</p>
+</td>
+</tr></tbody>
+</table>
+###InstallationStatus { #hypershift.openshift.io/v1beta1.InstallationStatus }
+<p>
+(<em>Appears on:</em>
+<a href="#hypershift.openshift.io/v1beta1.HostedClusterStatus">HostedClusterStatus</a>)
+</p>
+<p>
+<p>InstallationStatus tracks the progress of initial cluster provisioning.</p>
+</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>stage</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.InstallationStage">
+InstallationStage
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>stage is the current phase of the installation lifecycle.
+When omitted, the HyperShift operator has not yet evaluated the
+installation stage for this cluster.
+The HyperShift operator only advances this value forward through the stages
+listed below; it does not move it backward if a precondition is later lost.
+Current health is reported by the HostedCluster conditions, not by this field.
+Valid values are Initializing, InfrastructureReady, ControlPlaneProvisioning,
+APIServerAvailable, WorkerAvailable, WaitingForOperators and InstallationComplete.
+When set to Initializing, the cluster has been created but no control plane
+components have started yet.
+When set to InfrastructureReady, infrastructure prerequisites (networking, DNS,
+load balancers) are available.
+When set to ControlPlaneProvisioning, control plane components are being
+created and started.
+When set to APIServerAvailable, the Kubernetes API server is reachable and
+serving requests.
+When set to WorkerAvailable, at least one worker node has joined the cluster
+and is healthy.
+When set to WaitingForOperators, the hosted control plane KubeConfig is
+available and the cluster is waiting for the ClusterVersion to report all
+operators as available.
+When set to InstallationComplete, the cluster installation has completed
+successfully.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>lastTransitionTime,omitempty,omitzero</code></br>
+<em>
+<a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#time-v1-meta">
+Kubernetes meta/v1.Time
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>lastTransitionTime is the time at which stage last transitioned
+to a new value.
+When omitted, stage has not yet been set.
+For clusters installed before this field existed, this is the time the field
+was first populated after upgrade, not the original installation time.</p>
 </td>
 </tr>
 </tbody>
@@ -65546,6 +66493,29 @@ In disconnected environments, pinned images are not part of the hosted cluster p
 - On **release-4.21/4.22**: users must manually mirror the 4.20.10 release. Tracked under OCPBUGS-74263 and OCPBUGS-86056.
 - On **main/5.0+**: users must manually mirror the OCP 4.22 `cluster-capi-controllers` image listed above. Tracked under OCPBUGS-123171 and OCPBUGS-140990.
 
+## Core CAPI Manager Client Rate Limits
+
+On `main`, the HyperShift operator starts the core CAPI manager (`cluster-capi-controllers`) with explicit client-side rate limits:
+
+```text
+--kube-api-qps=100
+--kube-api-burst=200
+--clustercache-client-qps=100
+--clustercache-client-burst=200
+```
+
+`--kube-api-*` limit the manager's client for the management cluster API server. `--clustercache-client-*` limit the client it uses to reach the hosted cluster's API server.
+
+The flags are added when either of these is true:
+
+- the hosted cluster's payload version is 4.19 or later, or
+- the manager runs the backward compatibility pinned image described above (payloads below 4.21 without an annotation override).
+
+When `hypershift.openshift.io/capi-manager-image` sets any other image and the payload version is below 4.19, the flags are not added. CAPI manager builds from before OCP 4.19 may not register them. For example, the OCP 4.18 build only has the older `--clustercachetracker-client-*` flags and fails to start with `--clustercache-client-*`.
+
+!!! warning
+    Like the other version-gated CAPI manager arguments, from payload version 4.19 onwards these flags are added whatever image the annotation sets. For hosted clusters at payload version 4.19 or later, an image set with `hypershift.openshift.io/capi-manager-image` must be a `cluster-capi-controllers` build that registers these flags, such as the one shipped in the hosted cluster's own payload. An image that does not register them fails to start with an `unknown flag` error.
+
 ## Related Files
 
 - `support/backwardcompat/backwardcompat.go` -- backward compatibility image pinning
@@ -65553,6 +66523,7 @@ In disconnected environments, pinned images are not part of the hosted cluster p
 - `hypershift-operator/controllers/hostedcluster/internal/platform/{aws,azure,gcp,kubevirt,agent,openstack,powervs}/` -- per-platform `CAPIProviderDeploymentSpec()`
 - `support/images/envvars.go` -- env var to payload image name mapping
 - `hypershift-operator/controllers/hostedcluster/hostedcluster_controller.go` -- CAPI manager image override
+- `control-plane-operator/controllers/hostedcontrolplane/v2/capi_manager/deployment.go` -- CAPI manager arguments, including the client rate limits
 
 
 ---
@@ -74235,103 +75206,104 @@ artifacts/
 
 ## `artifacts/e2e-v2-gke/`
 
-The workflow runs 13 explicit steps. Each step directory contains `build-log.txt`, `finished.json`, and `sidecar-logs.json`. Steps with additional artifacts are noted below.
+The workflow provisions a GKE management cluster, installs the HyperShift
+operator, and then uses the v2 lifecycle binaries (`create-guests`, `run-tests`,
+`dump-guests`, `destroy-guests`) to create the GCP guest clusters, run the test
+suite against them, and tear them down. Cluster names and variants come from the
+resolved `TestPlan`; the default GCP plan creates two clusters, one per variant
+(`default` and `ingress`).
+
+Each step directory contains `build-log.txt`, `finished.json`, and
+`sidecar-logs.json`. Steps with additional artifacts are noted below.
 
 ```
 e2e-v2-gke/
+├── hypershift-gcp-wif-auth/  # writes WIF credential config to SHARED_DIR
 ├── ipi-install-rbac/  # grants image-puller RBAC to the CI pod
-├── hypershift-gcp-gke-prerequisites/  # installs CRDs (prometheus-operator, Route, DNSEndpoint)
 ├── hypershift-gcp-gke-provision/  # creates ephemeral GCP projects, GKE Autopilot cluster
+├── hypershift-gcp-gke-prerequisites/  # installs CRDs (prometheus-operator, Route, DNSEndpoint)
 ├── hypershift-install/  # installs HyperShift operator with GCP support
 ├── hypershift-gcp-control-plane-setup/  # creates operator GCP SA, configures WIF for PSC and ExternalDNS
 ├── hypershift-gcp-hosted-cluster-setup/  # generates RSA keypair, creates WIF pool/SAs, HC network
-├── create-hostedcluster/  # runs `hypershift create cluster gcp`
+├── hypershift-resolve-nodepool-releases/  # resolves n-1..n-4 release images for NodePool skew tests
+├── hypershift-write-test-plan/  # optionally writes a test plan to SHARED_DIR
+├── hypershift-gcp-create-guests/  # runs `create-guests`; creates guest clusters, waits for Available and rollout
 │   └── artifacts/
-│       └── junit_hosted_cluster.xml
-├── tests/  # runs Ginkgo v2 test suite
+│       └── junit_hosted_cluster_<hc-name>.xml   # version-rollout result, per cluster reaching rollout
+├── tests/  # runs `run-tests`, one `test-e2e-v2` process per TestGroup
 │   └── artifacts/
-│       └── junit_report.xml
-├── dump/  # runs `hypershift dump cluster`, collects cluster state
+│       └── junit_<test-group>.xml               # one per TestGroup
+├── dump/  # runs `dump-guests`; `hypershift dump cluster` per cluster
 │   └── artifacts/
-│       ├── hypershift-dump.tar
-│       ├── aggregated-discovery-api.yaml
-│       ├── aggregated-discovery-apis.yaml
-│       ├── event-filter.html
-│       ├── timestamp
-│       ├── cluster-scoped-resources/
-│       │   └── core/
-│       │       └── nodes/
-│       │           └── <node-name>.yaml
-│       ├── hostedcluster-<hc-name>/  # guest cluster dump (worker node logs + all guest namespaces)
-│       │   ├── aggregated-discovery-api.yaml
-│       │   ├── aggregated-discovery-apis.yaml
-│       │   ├── event-filter.html
-│       │   ├── timestamp
-│       │   ├── worker.nodes.log      # journal logs from worker nodes
-│       │   ├── cluster-scoped-resources/
-│       │   └── namespaces/           # guest namespaces (kube-system, openshift-*, etc.)
-│       └── namespaces/
-│           ├── clusters/
-│           │   ├── core/
-│           │   │   └── configmaps/
-│           │   └── hypershift.openshift.io/
-│           │       ├── hostedclusters/
-│           │       └── nodepools/
-│           ├── clusters-<hc-name>/
-│           │   ├── apps/
-│           │   │   ├── deployments/
-│           │   │   ├── replicasets/
-│           │   │   └── statefulsets/
-│           │   ├── batch/
-│           │   ├── cluster.x-k8s.io/
-│           │   │   ├── clusters/
-│           │   │   ├── machinedeployments/
-│           │   │   ├── machines/
-│           │   │   └── machinesets/
-│           │   ├── core/
-│           │   │   ├── configmaps/
-│           │   │   ├── endpoints/
-│           │   │   ├── events/
-│           │   │   ├── persistentvolumeclaims/
-│           │   │   ├── pods/
-│           │   │   │   └── logs/     # one log file per container
-│           │   │   └── services/
-│           │   ├── hypershift.openshift.io/
-│           │   │   ├── controlplanecomponents/
-│           │   │   └── hostedcontrolplanes/
-│           │   ├── monitoring.coreos.com/
-│           │   ├── networking.k8s.io/
-│           │   ├── policy/
-│           │   └── route.openshift.io/
-│           └── hypershift/
-│               ├── apps/
-│               │   ├── deployments/
-│               │   └── replicasets/
-│               ├── core/
-│               │   ├── configmaps/
-│               │   ├── endpoints/
-│               │   ├── events/
-│               │   ├── pods/
-│               │   └── services/
-│               └── monitoring.coreos.com/
-│                   ├── podmonitors/
-│                   └── servicemonitors/
-├── hypershift-k8sgpt/  # K8sGPT AI-powered analysis per namespace
-│   └── artifacts/
-│       ├── hostedcluster/
-│       │   └── result.json
-│       └── namespaces/
-│           ├── clusters/
-│           │   └── result.json
-│           ├── clusters-<hc-name>/
-│           │   └── result.json
-│           └── hypershift/
-│               └── result.json
+│       └── <hc-name>/                           # one directory per cluster
+│           ├── hypershift-dump.tar.gz
+│           ├── aggregated-discovery-api.yaml
+│           ├── aggregated-discovery-apis.yaml
+│           ├── event-filter.html
+│           ├── timestamp
+│           ├── cluster-scoped-resources/
+│           │   └── core/
+│           │       └── nodes/
+│           │           └── <node-name>.yaml
+│           ├── hostedcluster-<hc-name>/  # guest cluster dump (worker node logs + all guest namespaces)
+│           │   ├── aggregated-discovery-api.yaml
+│           │   ├── aggregated-discovery-apis.yaml
+│           │   ├── event-filter.html
+│           │   ├── timestamp
+│           │   ├── worker.nodes.log      # journal logs from worker nodes
+│           │   ├── cluster-scoped-resources/
+│           │   └── namespaces/           # guest namespaces (kube-system, openshift-*, etc.)
+│           └── namespaces/
+│               ├── clusters/
+│               │   ├── core/
+│               │   │   └── configmaps/
+│               │   └── hypershift.openshift.io/
+│               │       ├── hostedclusters/
+│               │       └── nodepools/
+│               ├── clusters-<hc-name>/
+│               │   ├── apps/
+│               │   │   ├── deployments/
+│               │   │   ├── replicasets/
+│               │   │   └── statefulsets/
+│               │   ├── batch/
+│               │   ├── cluster.x-k8s.io/
+│               │   │   ├── clusters/
+│               │   │   ├── machinedeployments/
+│               │   │   ├── machines/
+│               │   │   └── machinesets/
+│               │   ├── core/
+│               │   │   ├── configmaps/
+│               │   │   ├── endpoints/
+│               │   │   ├── events/
+│               │   │   ├── persistentvolumeclaims/
+│               │   │   ├── pods/
+│               │   │   │   └── logs/     # one log file per container
+│               │   │   └── services/
+│               │   ├── hypershift.openshift.io/
+│               │   │   ├── controlplanecomponents/
+│               │   │   └── hostedcontrolplanes/
+│               │   ├── monitoring.coreos.com/
+│               │   ├── networking.k8s.io/
+│               │   ├── policy/
+│               │   └── route.openshift.io/
+│               └── hypershift/
+│                   ├── apps/
+│                   │   ├── deployments/
+│                   │   └── replicasets/
+│                   ├── core/
+│                   │   ├── configmaps/
+│                   │   ├── endpoints/
+│                   │   ├── events/
+│                   │   ├── pods/
+│                   │   └── services/
+│                   └── monitoring.coreos.com/
+│                       ├── podmonitors/
+│                       └── servicemonitors/
 ├── hypershift-debug/  # generates quick-access debug links
 │   └── artifacts/
 │       └── custom-link-tools.html
-├── hypershift-gcp-gke-deprovision/  # deletes hosted-cluster and control-plane GCP projects
-└── destroy/  # runs `hypershift destroy cluster gcp`
+├── destroy-guests/  # runs `destroy-guests`; `hypershift destroy cluster gcp` per cluster
+└── hypershift-gcp-gke-deprovision/  # deletes hosted-cluster and control-plane GCP projects
 ```
 
 ## Quick Navigation Index
@@ -74340,43 +75312,32 @@ e2e-v2-gke/
 
 | What you're looking for | Path |
 |-------------------------|------|
-| Guest cluster dump | `artifacts/e2e-v2-gke/dump/artifacts/hostedcluster-<hc-name>/` |
-| Guest cluster namespaces | `artifacts/e2e-v2-gke/dump/artifacts/hostedcluster-<hc-name>/namespaces/` |
-| Worker node logs | `artifacts/e2e-v2-gke/dump/artifacts/hostedcluster-<hc-name>/worker.nodes.log` |
-| Control plane pod logs | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters-<hc-name>/core/pods/logs/` |
-| HostedCluster CR | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters/hypershift.openshift.io/hostedclusters/` |
-| NodePool CR | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters/hypershift.openshift.io/nodepools/` |
-| HostedControlPlane CR | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters-<hc-name>/hypershift.openshift.io/hostedcontrolplanes/` |
-| Control plane pods | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters-<hc-name>/core/pods/` |
-| Control plane deployments | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters-<hc-name>/apps/deployments/` |
-| CAPI machines | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/clusters-<hc-name>/cluster.x-k8s.io/machines/` |
-| HyperShift operator pods | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/hypershift/core/pods/` |
-| HyperShift operator deployments | `artifacts/e2e-v2-gke/dump/artifacts/namespaces/hypershift/apps/deployments/` |
-| K8sGPT analysis (control plane) | `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/namespaces/clusters-<hc-name>/result.json` |
-| K8sGPT analysis (operator) | `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/namespaces/hypershift/result.json` |
-| Cluster creation result | `artifacts/e2e-v2-gke/create-hostedcluster/artifacts/junit_hosted_cluster.xml` |
-| Test results | `artifacts/e2e-v2-gke/tests/artifacts/junit_report.xml` |
+| Guest cluster dump | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/hostedcluster-<hc-name>/` |
+| Guest cluster namespaces | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/hostedcluster-<hc-name>/namespaces/` |
+| Worker node logs | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/hostedcluster-<hc-name>/worker.nodes.log` |
+| Control plane pod logs | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters-<hc-name>/core/pods/logs/` |
+| HostedCluster CR | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters/hypershift.openshift.io/hostedclusters/` |
+| NodePool CR | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters/hypershift.openshift.io/nodepools/` |
+| HostedControlPlane CR | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters-<hc-name>/hypershift.openshift.io/hostedcontrolplanes/` |
+| Control plane pods | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters-<hc-name>/core/pods/` |
+| Control plane deployments | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters-<hc-name>/apps/deployments/` |
+| CAPI machines | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/clusters-<hc-name>/cluster.x-k8s.io/machines/` |
+| HyperShift operator pods | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/hypershift/core/pods/` |
+| HyperShift operator deployments | `artifacts/e2e-v2-gke/dump/artifacts/<hc-name>/namespaces/hypershift/apps/deployments/` |
+| Cluster version-rollout result | `artifacts/e2e-v2-gke/hypershift-gcp-create-guests/artifacts/junit_hosted_cluster_<hc-name>.xml` |
+| Test results | `artifacts/e2e-v2-gke/tests/artifacts/junit_<test-group>.xml` |
 
-> `<hc-name>` is the HostedCluster name (e.g. `gcp-hc-2e2dd848`), making the full namespace `clusters-<hc-name>`. The actual value is visible in the `artifacts/e2e-v2-gke/dump/artifacts/namespaces/` directory listing.
+> `<hc-name>` is the HostedCluster name, derived from `PROW_JOB_ID` and the cluster variant (e.g. `default-2e2dd848ab` for the `default` variant), making the full control plane namespace `clusters-<hc-name>`. The actual value is visible in the `artifacts/e2e-v2-gke/dump/artifacts/` directory listing.
+>
+> `create-guests` writes `junit_hosted_cluster_<hc-name>.xml` only once a cluster reaches the version-rollout phase; cluster creation or availability failures are reported in the step log instead.
 
 ## Test Results
 
 | File | Description |
 |------|-------------|
-| `artifacts/e2e-v2-gke/create-hostedcluster/artifacts/junit_hosted_cluster.xml` | Cluster creation result |
-| `artifacts/e2e-v2-gke/tests/artifacts/junit_report.xml` | Full Ginkgo v2 test results |
+| `artifacts/e2e-v2-gke/hypershift-gcp-create-guests/artifacts/junit_hosted_cluster_<hc-name>.xml` | Per-cluster version-rollout result; emitted only after the cluster becomes Available, so creation and availability failures appear in the step log instead |
+| `artifacts/e2e-v2-gke/tests/artifacts/junit_<test-group>.xml` | Ginkgo v2 results for one `TestGroup` (the default GCP plan has two groups, `default` and `ingress`) |
 | `artifacts/junit_operator.xml` | CI operator-level results |
-
-## K8sGPT Analysis
-
-The `hypershift-k8sgpt` step produces AI-powered analysis per scope:
-
-| File | Scope |
-|------|-------|
-| `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/hostedcluster/result.json` | HostedCluster |
-| `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/namespaces/clusters/result.json` | `clusters` namespace |
-| `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/namespaces/clusters-<hc-name>/result.json` | Control plane namespace |
-| `artifacts/e2e-v2-gke/hypershift-k8sgpt/artifacts/namespaces/hypershift/result.json` | `hypershift` namespace |
 
 
 ---
