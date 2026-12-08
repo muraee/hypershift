@@ -40,12 +40,14 @@ func EnqueueNodePool(_ context.Context, obj client.Object) []reconcile.Request {
 // AdvanceRetiredRolloutGeneration moves the spec.retiredRolloutGeneration watermark forward to gen.
 // The watermark asserts that none of the pool's machines uses any generation at or below it, so the
 // caller computes gen as the lowest generation referenced by any MachineSet (or InPlace target) or
-// provisioning Machine, minus 1 — not the generation it just finished draining, because rollouts can
-// overtake each other and leave generations the pool never pointed at, which only the watermark (or
-// the generator's retention cap) releases. It is level-triggered and monotonic. The guard is evaluated against a
-// freshly-read object and the patch carries an optimistic lock, so the contract holds even when the
-// caller passes a stale cr: a gen at or below the server value never regresses it, and a concurrent
-// writer causes a conflict the caller can retry. The caller's cr is synced to the resulting value.
+// provisioning Machine, minus 1. It is not the generation the caller just finished draining,
+// because rollouts can overtake each other and leave generations the pool never pointed at, which
+// only the watermark (or the generator's retention cap) releases.
+//
+// It is level-triggered and monotonic. The guard is evaluated against a freshly read object and the
+// patch carries an optimistic lock, so the contract holds even when the caller passes a stale cr: a
+// gen at or below the server value never regresses it, and a concurrent writer causes a conflict
+// the caller can retry. The caller's cr is synced to the resulting value.
 func AdvanceRetiredRolloutGeneration(ctx context.Context, c client.Client, cr *hyperv1.IgnitionPayload, gen int64) error {
 	fresh := &hyperv1.IgnitionPayload{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
@@ -64,8 +66,8 @@ func AdvanceRetiredRolloutGeneration(ctx context.Context, c client.Client, cr *h
 	return nil
 }
 
-// joinAdditionalRolloutInputs combines the caller's additionalRolloutInputs with the global-config term,
-// comma-separated like the endpoint identity terms.
+// joinAdditionalRolloutInputs combines the caller's additionalRolloutInputs with the global-config
+// term, comma-separated like the endpoint identity terms.
 func joinAdditionalRolloutInputs(additional, globalConfig string) string {
 	if additional == "" {
 		return globalConfig
@@ -100,27 +102,14 @@ type Inputs struct {
 	MachineSetName  string
 }
 
-// Reconcile drives one NodePool's IgnitionPayload. The consumer contract: only the consumer's own
-// writes change the rollout inputs, the generator processes at most one write pass at a time, and it
-// never publishes a partially written set of inputs.
+// Reconcile drives one NodePool's IgnitionPayload under the consumer contract (see the package
+// doc):
 //
-//  1. Management-only inputs (the HAProxy config) are written first and without a gate: a change to
-//     them only refreshes the current payload in place, it never rolls nodes.
-//  2. Write gate: new rollout inputs are written only once the generator has processed the latest
-//     spec (PayloadGenerated.observedGeneration == metadata.generation, whatever its status, so a
-//     failing spec can still be fixed). A paused CR, an interrupted write pass, is always completed.
-//  3. Write pass: if anything differs, set spec.reconciliation to RolloutsPaused, write every
-//     rollout ConfigMap, then write the spec, the NTO adoption state, and reconciliation=Active in
-//     one Update. The generator never commits a rollout while paused, so one pass yields at most one
-//     new generation.
+//  1. Write the management-only ConfigMaps, without a gate.
+//  2. Wait for the write gate, unless the CR is paused.
+//  3. If anything differs from what exists, run a write pass.
 //  4. Otherwise status.current was generated from these inputs: return its userData Secret name for
 //     the caller to point the machines at. For InPlace pools, also write the legacy compat Secret.
-//
-// A pending change supersedes a generation the machines have not adopted yet: if the inputs changed
-// again while the previous pass was being rendered (for example, a user corrects a mistaken edit),
-// the new inputs are written before anything is re-pointed, so the pool rolls once, straight to the
-// corrected configuration. The skipped generation stays retained until the floor passes it, so the
-// pool can lag status.current by more than one generation, bounded by the generator's retention cap.
 //
 // It returns "" while there is nothing new to point the machines at, and the caller keeps them on
 // the userData they already use. It returns ErrHostedControlPlaneConfigurationPending until the
@@ -252,15 +241,12 @@ func (p *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
 	return desiredState{nto: nto, projection: proj, spec: spec}
 }
 
-// writeInputsUnderPause writes a full set of rollout inputs under a pause: spec.reconciliation=RolloutsPaused,
-// every rollout ConfigMap, then the spec, metadata, and reconciliation=Active in one Update. The management ConfigMaps are
-// written before it, outside the pause: they never feed the rollout hash.
+// writeInputsUnderPause runs a write pass (see "Write pass" in the package doc).
 //
-// The pause Update is issued even when cr already shows paused (an interrupted pass): it carries
-// cr's resourceVersion, so a stale cached CR (one still showing an earlier pass's pause after the
-// live CR was unpaused) fails with a conflict before any rollout ConfigMap is written, instead of
-// writing them to an unpaused CR the generator may render mid-write. Against a current CR that is
-// already paused, it is a no-op.
+// The pause Update is issued even when cr already shows paused: it carries cr's resourceVersion, so
+// a stale cached CR (still showing an earlier pass's pause after the live CR was unpaused) fails
+// with a conflict before any rollout ConfigMap is written. Against a current, already paused CR it
+// is a no-op.
 func (p *consumerReconcile) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
 	if err := pauseIgnitionPayloadCR(ctx, p.c, cr); err != nil {
 		return err
@@ -330,10 +316,10 @@ func (p *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.Igni
 	return changes, nil
 }
 
-// currentUserDataSecretName returns status.current's userData Secret name for the caller to point machines at.
-// For InPlace pools it first writes the byte-compatible legacy Secret the HCCO reads directly (no
-// HTTP fetch), pairing status.current's payload with the consumer's ReleaseVersion. That pairing is
-// only correct for a payload generated from the latest spec, which the caller has checked.
+// currentUserDataSecretName returns status.current's userData Secret name for the caller to point
+// machines at. For InPlace pools it first writes the legacy Secret the HCCO reads directly, pairing
+// status.current's payload with the consumer's ReleaseVersion. That pairing is only correct for a
+// payload generated from the latest spec, which the caller has checked.
 func (p *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
 	if err := reconcileLegacyInPlaceSecret(ctx, p.c, p.store, p.in.MachineSetName,
 		p.nodePool.Spec.Management.UpgradeType, p.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
@@ -356,10 +342,9 @@ func payloadGeneratedForSpec(cr *hyperv1.IgnitionPayload) bool {
 	return generatorObservedSpec(cr) && apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
 }
 
-// RemoveConsumerFinalizer removes the consumer finalizer from the NodePool's IgnitionPayload
-// CR so it (and its owned ConfigMaps + the generator-authored userData Secrets, via owner-reference
-// garbage collection, once the generator's store-cleanup finalizer also clears) can be reclaimed.
-// Other controllers' finalizers are left intact. An absent CR is a no-op.
+// RemoveConsumerFinalizer removes the consumer finalizer from the NodePool's IgnitionPayload, so
+// the CR and the objects it owns can be garbage-collected once the generator's store-cleanup
+// finalizer also clears. Other finalizers are left intact, and an absent CR is a no-op.
 func RemoveConsumerFinalizer(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string) error {
 	cr := &hyperv1.IgnitionPayload{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: hcpNamespace, Name: nodePoolName}, cr); err != nil {

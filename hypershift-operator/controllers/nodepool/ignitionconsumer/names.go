@@ -39,15 +39,14 @@ func haproxyConfigMapName(crName string) string {
 	return netutil.ShortenName(haproxyConfigMapBase, crName, validation.DNS1123SubdomainMaxLength)
 }
 
-// ntoCopyName is the content-addressed name of the copy of an NTO-generated ConfigMap. The name
-// carries a digest of the copied data and copies are immutable, so a copy that exists under a name
-// always holds that content: the set of names the spec references fully identifies the NTO output
-// the pool uses, and checking that those copies exist is a complete integrity check.
+// ntoCopyName is the content-addressed name of the copy of an NTO-generated ConfigMap (see
+// "Immutable NTO copies" in the package doc).
 func ntoCopyName(crName string, source corev1.ConfigMap) string {
 	return netutil.ShortenName(ntoCopyPrefix+source.GetName()+"-"+configMapDataDigest(source.Data), crName, validation.DNS1123SubdomainMaxLength)
 }
 
-// configMapDataDigest is a short, collision-resistant digest of ConfigMap data, independent of key order.
+// configMapDataDigest is a short, collision-resistant digest of ConfigMap data, independent of key
+// order.
 func configMapDataDigest(data map[string]string) string {
 	keys := make([]string, 0, len(data))
 	for k := range data {

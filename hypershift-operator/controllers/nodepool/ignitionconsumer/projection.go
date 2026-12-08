@@ -22,21 +22,17 @@ import (
 // configDataKey is the ConfigMap data key the projected config is written under.
 const configDataKey = payloadstore.ConfigDataKey
 
-// configMapProjection is everything one consumer pass declares for a CR: the reference lists for the spec and
-// the CR-owned ConfigMaps to write. Every rollout input lives in a CR-owned ConfigMap the consumer
-// writes (user copies, the rendered core MachineConfigs, NTO copies), so only the consumer's own
-// writes change the rollout hash. The consumer never parses a ConfigMap's contents.
+// configMapProjection is what one write pass declares for a CR: the reference lists for the spec
+// and the CR-owned ConfigMaps to write (see "Own inputs" in the package doc).
 type configMapProjection struct {
 	rolloutRefs []hyperv1.ConfigMapReference
 	mgmtRefs    []hyperv1.ConfigMapReference
 	// rolloutWrites are the rollout ConfigMaps to write, by name: the user copies and the core
 	// MachineConfigs.
 	rolloutWrites map[string]map[string]string
-	// ntoWrites are the NTO copies to create. Copies are content-addressed and immutable, so they are
-	// only ever created; a pass that keeps the referenced copies lists none.
+	// ntoWrites are the NTO copies to create. A pass that keeps the referenced copies lists none.
 	ntoWrites map[string]map[string]string
-	// mgmtWrites are the management-only ConfigMaps to write (the HAProxy config). A change to them
-	// only refreshes the current payload, so they are written without the rollout gate or a pause.
+	// mgmtWrites are the management-only ConfigMaps to write (the HAProxy config).
 	mgmtWrites map[string]map[string]string
 }
 
@@ -74,8 +70,9 @@ func sortRefs(refs []hyperv1.ConfigMapReference) {
 	sort.Slice(refs, func(i, j int) bool { return refs[i].Name < refs[j].Name })
 }
 
-// writeConfigMaps creates or updates every ConfigMap in writes, owned by the CR, in name order. With
-// immutable set, the ConfigMaps are created immutable (content-addressed copies are never updated).
+// writeConfigMaps creates or updates every ConfigMap in writes, owned by the CR, in name order.
+// With immutable set, they are only ever created, immutable (see "Immutable NTO copies" in the
+// package doc).
 func writeConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string, immutable bool) error {
 	names := make([]string, 0, len(writes))
 	for name := range writes {
@@ -98,9 +95,9 @@ type configMapComparison struct {
 	controlled bool
 }
 
-// compareConfigMaps compares every ConfigMap in writes with the desired data and owner. Together the
-// two results are the comparison CreateOrUpdate makes, so a pass whose inputs did not change performs
-// no writes; they are reported separately because only a content change rolls the pool.
+// compareConfigMaps compares every ConfigMap in writes with the desired data and owner. Together
+// the two results are the comparison CreateOrUpdate makes, so a pass whose inputs did not change
+// writes nothing. They are reported separately because only a content change rolls the pool.
 func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (configMapComparison, error) {
 	state := configMapComparison{contentMatches: true, controlled: true}
 	for name, data := range writes {
@@ -122,9 +119,8 @@ func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string
 	return state, nil
 }
 
-// upsertOwnedConfigMap creates or updates a ConfigMap in hcpNamespace with the given data and sets
-// owner as its controller reference. An immutable ConfigMap is only ever created: its name identifies
-// its content, so an existing one already holds data.
+// upsertOwnedConfigMap creates or updates a ConfigMap with the given data and sets owner as its
+// controller reference. An immutable ConfigMap is only ever created.
 func upsertOwnedConfigMap(ctx context.Context, c client.Client, hcpNamespace, name string,
 	owner *hyperv1.IgnitionPayload, data map[string]string, immutable bool) error {
 	cm := &corev1.ConfigMap{
