@@ -7,13 +7,11 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
-	"github.com/openshift/hypershift/support/netutil"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,26 +21,6 @@ import (
 // configDataKey is the ConfigMap data key holding an ignition config payload. It matches the
 // NodePool controller's TokenSecretConfigKey and the generator's configDataKey.
 const configDataKey = "config"
-
-// userConfigCopyName is the deterministic, per-CR name of a copied user ConfigMap
-// in the HCP namespace. It is namespaced by the CR name so copies for different
-// NodePools sharing one HCP namespace never collide, mirroring the NTO mirror
-// naming convention. User ConfigMap names are arbitrary, so copies carry the
-// userConfigCopyPrefix, which no generated (core, NTO copy, HAProxy) ConfigMap
-// name starts with: a user ConfigMap named, e.g., "apiserver-haproxy" can never
-// share a name with a generated one.
-func userConfigCopyName(crName, sourceName string) string {
-	return netutil.ShortenName(userConfigCopyPrefix+sourceName, crName, validation.DNS1123SubdomainMaxLength)
-}
-
-// userConfigCopyPrefix reserves the copied-user-ConfigMap naming domain in the HCP namespace.
-const userConfigCopyPrefix = "user-"
-
-// haproxyConfigMapName is the per-CR name of the materialized apiserver-HAProxy
-// ConfigMap in the HCP namespace.
-func haproxyConfigMapName(crName string) string {
-	return netutil.ShortenName("apiserver-haproxy", crName, validation.DNS1123SubdomainMaxLength)
-}
 
 // projection is everything one consumer pass declares for a CR: the reference lists for the spec and
 // the CR-owned ConfigMaps to write. Every rollout input lives in a CR-owned ConfigMap the consumer

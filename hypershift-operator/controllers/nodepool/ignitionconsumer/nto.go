@@ -2,20 +2,15 @@ package ignitionconsumer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"sort"
 	"strings"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
-	"github.com/openshift/hypershift/support/netutil"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,37 +21,9 @@ import (
 // metadata.generation, so recording them never touches the generator gate.
 const (
 	ntoAdoptedControlPlaneReleaseAnnotation = "hypershift.openshift.io/ignition-nto-adopted-control-plane-release"
-	ntoAdoptedTuningInputHashAnnotation     = "hypershift.openshift.io/ignition-nto-adopted-tuning-input-hash"
+
+	ntoAdoptedTuningInputHashAnnotation = "hypershift.openshift.io/ignition-nto-adopted-tuning-input-hash"
 )
-
-// ntoCopyPrefix reserves the copied-NTO-ConfigMap naming domain in the HCP namespace. No user copy
-// (userConfigCopyPrefix), core, or HAProxy ConfigMap name starts with it.
-const ntoCopyPrefix = "nto-copy-"
-
-// ntoCopyName is the content-addressed, per-CR name of the copy of an NTO-generated ConfigMap. The
-// name carries a digest of the copied data and copies are immutable, so a copy that exists under a
-// name always holds that content: the set of names the spec references fully identifies the NTO
-// output the pool uses, and checking that those copies exist is a complete integrity check.
-func ntoCopyName(crName string, source corev1.ConfigMap) string {
-	return netutil.ShortenName(ntoCopyPrefix+source.GetName()+"-"+dataDigest(source.Data), crName, validation.DNS1123SubdomainMaxLength)
-}
-
-// dataDigest is a short, collision-resistant digest of ConfigMap data, independent of key order.
-func dataDigest(data map[string]string) string {
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	h := sha256.New()
-	for _, k := range keys {
-		h.Write([]byte(k))
-		h.Write([]byte{0})
-		h.Write([]byte(data[k]))
-		h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
-}
 
 // ntoCopySet is the NTO output a pass references: the copy names, and the copies it must create
 // (none when the pass keeps the copies the CR already references).
