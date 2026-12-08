@@ -9,8 +9,6 @@ import (
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 func setPayloadGenerated(cr *hyperv1.IgnitionPayload, observedGen int64) {
@@ -20,26 +18,44 @@ func setPayloadGenerated(cr *hyperv1.IgnitionPayload, observedGen int64) {
 	})
 }
 
-// generationFailed records PayloadGenerated=False with reason for a failure to generate the payload
-// for the spec generation this reconcile processed, then returns err so the reconcile requeues. It
-// covers input failures (InputsUnavailable: a referenced object that does not exist yet, a release
-// lookup failure, a missing HostedControlPlane), render failures (RenderFailed: the MCO rejects
-// content validation accepted), and a new generation's userData Secret that cannot be written
-// (UserDataUnavailable). Recording the observed generation lets a consumer that gates its
-// writes on observedGeneration write the spec that fixes the failure (e.g. one that drops a reference
-// to a deleted ConfigMap, or corrects a config the render rejects); status.current is left untouched
-// and stays servable.
-func (r *Reconciler) generationFailed(ctx context.Context, cr *hyperv1.IgnitionPayload, observedGen int64, reason string, err error) (ctrl.Result, error) {
-	if patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, cr, &cr.Status.Conditions, metav1.Condition{
+// generationError is a failure to generate the payload for the processed spec, recorded as
+// PayloadGenerated=False with reason.
+type generationError struct {
+	reason string
+	err    error
+	// retry returns the error so the reconcile requeues. An invalid config does not retry: only a
+	// spec change, which triggers its own reconcile, can fix it.
+	retry bool
+}
+
+func (e *generationError) Error() string { return e.err.Error() }
+func (e *generationError) Unwrap() error { return e.err }
+
+func retryableFailure(reason string, err error) *generationError {
+	return &generationError{reason: reason, err: err, retry: true}
+}
+
+// recordGenerationFailure records PayloadGenerated=False for the spec generation this reconcile
+// processed and returns the error to retry, if any. Recording the observed generation lets a
+// consumer that gates its writes on observedGeneration write the spec that fixes the failure (for
+// example one that drops a reference to a deleted ConfigMap, or corrects a config the render
+// rejects). status.current is left untouched and stays servable.
+func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *reconcilePass, failure *generationError) error {
+	patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, p.cr, &p.cr.Status.Conditions, metav1.Condition{
 		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
 		Status:             metav1.ConditionFalse,
-		Reason:             reason,
-		Message:            conditionMessage(err),
-		ObservedGeneration: observedGen,
-	}); patchErr != nil {
-		return ctrl.Result{}, errors.Join(err, patchErr)
+		Reason:             failure.reason,
+		Message:            conditionMessage(failure),
+		ObservedGeneration: p.observedGen,
+	})
+	switch {
+	case !failure.retry:
+		return patchErr
+	case patchErr != nil:
+		return errors.Join(failure.err, patchErr)
+	default:
+		return failure.err
 	}
-	return ctrl.Result{}, err
 }
 
 // maxConditionMessageLength bounds a PayloadGenerated failure message, well below the API's 32768

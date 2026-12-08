@@ -2,6 +2,7 @@ package ignitionpayload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -54,6 +55,18 @@ func setRetention(cr *hyperv1.IgnitionPayload) {
 			retentionCap, cr.Spec.RetiredRolloutGeneration, cr.Status.OldestRetainedRolloutGeneration)
 	}
 	apimeta.SetStatusCondition(&cr.Status.Conditions, cond)
+}
+
+// reclaim frees every generation below the committed retention floor, then commits a higher floor
+// if the consumer's watermark moved. It needs no generation inputs, so it never waits on a healthy
+// config. A generation is freed only by a reconcile whose authoritative read already has it below
+// the floor, so a generation released by a floor commit is freed by the next reconcile, which that
+// commit's own watch event drives. The floor is raised even when the sweep fails: raising it does
+// not depend on the sweep, which the next reconcile retries.
+func (r *Reconciler) reclaim(ctx context.Context, p *reconcilePass) error {
+	sweepErr := r.sweepOrphans(ctx, p.owner, p.cr)
+	floorErr := r.advanceFloor(ctx, p.cr, p.committedGen)
+	return errors.Join(sweepErr, floorErr)
 }
 
 // advanceFloor commits a higher retention floor once the consumer's watermark has moved (or records

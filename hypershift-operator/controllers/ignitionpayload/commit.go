@@ -13,12 +13,28 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// errSpecChangedAtCommit aborts a rollout or rollout-hash rebaseline commit whose authoritative
-// re-read finds the CR paused, or at a different metadata.generation than the one this reconcile
-// processed: a consumer write pass started (or started and finished) after this reconcile read the
-// CR, so the inputs it hashed may mix old and new inputs. The consumer's writes are spec changes,
-// which trigger the reconcile that acts on the current inputs.
+// errSpecChangedAtCommit aborts a commit in commitIfSpecUnchanged.
 var errSpecChangedAtCommit = errors.New("the spec was paused or changed before the rollout commit")
+
+// commitIfSpecUnchanged commits mutate through commitStatus, unless the re-read CR is paused or at a
+// different spec generation than the one this reconcile processed. Either means a consumer write
+// pass started (or started and finished) after this reconcile read the CR, so the inputs it hashed
+// may mix old and new ones. The optimistic lock turns any such write into a conflict, so the re-read
+// always sees it. An aborted commit is not an error: the consumer's writes are spec changes, which
+// trigger the reconcile that acts on the current inputs.
+func (r *Reconciler) commitIfSpecUnchanged(ctx context.Context, p *reconcilePass, mutate func(cr *hyperv1.IgnitionPayload)) error {
+	err := r.commitStatus(ctx, p.cr, p.committedGen, func() error {
+		if p.cr.Spec.Reconciliation == hyperv1.IgnitionPayloadReconciliationRolloutsPaused || p.cr.Generation != p.observedGen {
+			return errSpecChangedAtCommit
+		}
+		mutate(p.cr)
+		return nil
+	})
+	if errors.Is(err, errSpecChangedAtCommit) {
+		return nil
+	}
+	return err
+}
 
 // commitStatus applies mutate through statuspatching.PatchStatus, re-reading the CR through the
 // APIReader (see uncachedGetClient) rather than the cache: PatchStatus re-reads into cr, and a cached

@@ -2,9 +2,11 @@ package ignitionpayload
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/backwardcompat"
 	"github.com/openshift/hypershift/support/manifests"
 	supportutil "github.com/openshift/hypershift/support/util"
 
@@ -18,24 +20,87 @@ import (
 // key GetPayload reads and hashes.
 const trustBundleKey = "ca-bundle.crt"
 
-// reconcileInputs are the credential bytes the CR names, read from its namespace.
-type reconcileInputs struct {
-	pullSecret  []byte
-	trustBundle []byte
+// generationInputs is what generate acts on: the two hashes of the CR's inputs and the arguments to
+// render the payload from them.
+type generationInputs struct {
+	identityHash string
+	rolloutHash  string
+	render       genInputs
 }
 
-// readInputs reads the pull-secret and trust-bundle the CR references. A
-// read failure is transient (the referenced object may not exist yet) and bubbles up as a requeue.
-func (r *Reconciler) readInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (reconcileInputs, error) {
+// collectInputs reads the inputs the CR names, validates its config, and computes the hashes. Every
+// failure is recorded as PayloadGenerated=False. A read failure is retried, because the referenced
+// object may not exist yet. An invalid config is not, because only a spec change can fix it.
+func (r *Reconciler) collectInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (generationInputs, *generationError) {
 	pullSecret, err := r.readSecretKey(ctx, cr.Namespace, cr.Spec.PullSecret.Name, corev1.DockerConfigJsonKey)
 	if err != nil {
-		return reconcileInputs{}, err
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 	trustBundle, err := readConfigMapKey(ctx, r.Client, cr.Namespace, cr.Spec.AdditionalTrustBundle.Name, trustBundleKey)
 	if err != nil {
-		return reconcileInputs{}, err
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
-	return reconcileInputs{pullSecret: pullSecret, trustBundle: trustBundle}, nil
+
+	resolved, err := resolveAndValidate(ctx, r.APIReader, r.Client, cr)
+	if err != nil {
+		var ve *validationError
+		if errors.As(err, &ve) {
+			return generationInputs{}, &generationError{reason: hyperv1.IgnitionPayloadInvalidConfigReason, err: err}
+		}
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+	}
+
+	// The hashes key on the release's OCP version, not its pullspec, matching the NodePool
+	// ConfigGenerator.Hash.
+	releaseImage, err := r.ReleaseProvider.Lookup(ctx, cr.Spec.ReleaseImage, pullSecret)
+	if err != nil {
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err))
+	}
+
+	// The cluster-configuration and cloud-config hashes come from the HostedControlPlane in this
+	// namespace, exactly what the CPO renders the machine-config-server ConfigMap from, so the
+	// render's freshness gate passes.
+	hcp, err := r.getHostedControlPlane(ctx)
+	if err != nil {
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+	}
+	hcConfigHash, err := backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration)
+	if err != nil {
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to hash hosted cluster configuration: %w", err))
+	}
+	cloudConfigHash, err := r.cloudConfigHash(ctx, hcp)
+	if err != nil {
+		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+	}
+
+	hashes := hashInputs{
+		resolved:                resolved,
+		releaseVersion:          releaseImage.Version(),
+		pullSecretName:          cr.Spec.PullSecret.Name,
+		pullSecretContent:       pullSecret,
+		trustBundleName:         cr.Spec.AdditionalTrustBundle.Name,
+		trustBundleContent:      trustBundle,
+		osImageStream:           cr.Spec.OSImageStream.Name,
+		additionalRolloutInputs: cr.Spec.AdditionalRolloutInputs,
+		hcConfigHash:            hcConfigHash,
+		cloudConfigHash:         cloudConfigHash,
+	}
+	return generationInputs{
+		identityHash: payloadIdentityHash(hashes),
+		rolloutHash:  rolloutHash(hashes),
+		render: genInputs{
+			releaseImage:   cr.Spec.ReleaseImage,
+			customConfig:   joinManifests(resolved),
+			pullSecretHash: supportutil.HashSimple(pullSecret),
+			// HashSimple formats with %v, so HashSimple([]byte(nil)) is "[]" while HashSimple("") is "".
+			// The MCO provider checks this against HashSimple(string(...)) of the trust bundle it
+			// fetches, so hash the string form; the pull secret is []byte on both sides.
+			trustBundleHash:     supportutil.HashSimple(string(trustBundle)),
+			hcConfigurationHash: hcConfigHash,
+			osImageStream:       cr.Spec.OSImageStream.Name,
+			cloudConfigHash:     cloudConfigHash,
+		},
+	}, nil
 }
 
 // readSecretKey returns the bytes under key in the named Secret, or nil if name is empty.
