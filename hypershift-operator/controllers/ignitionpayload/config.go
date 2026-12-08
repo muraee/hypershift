@@ -189,3 +189,14 @@ func defaultAndValidateConfigManifest(manifest []byte) ([]byte, error) {
 	}
 	return manifest, err
 }
+
+func joinManifests(r ResolvedConfig) string {
+	parts := make([]string, 0, 2)
+	if r.RolloutManifests != "" {
+		parts = append(parts, r.RolloutManifests)
+	}
+	if r.ManagementManifests != "" {
+		parts = append(parts, r.ManagementManifests)
+	}
+	return strings.Join(parts, "\n---\n")
+}
