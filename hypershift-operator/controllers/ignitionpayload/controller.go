@@ -106,10 +106,10 @@ type reconcilePass struct {
 	// committedGen is the status.current generation this reconcile decides on. commitStatus refuses
 	// to apply a mutation against any other.
 	committedGen int64
-	// observedGen is the spec generation generate processes, recorded as PayloadGenerated's
+	// observedGen is the spec generation generatePayload processes, recorded as PayloadGenerated's
 	// observedGeneration so a consumer can tell whether status.current reflects its latest spec. It
 	// is captured after reclaim, because the floor commit re-reads the CR and can bring in a newer
-	// spec; that newer spec is the one generate reads.
+	// spec; that newer spec is the one generatePayload reads.
 	observedGen int64
 	// currentUserDataReady reports whether token renewal ensured the current generation's userData
 	// Secret earlier in the reconcile.
@@ -138,14 +138,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	owner := payloadstore.OwnerRef{Namespace: cr.Namespace, Name: cr.Name}
 
 	if !cr.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.teardown(ctx, cr, owner)
+		return ctrl.Result{}, r.freeStoreOnDeletion(ctx, cr, owner)
 	}
 	if err := r.ensureFinalizer(ctx, cr); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	p := &reconcilePass{cr: cr, owner: owner, committedGen: cr.Status.Current.RolloutGeneration}
-	reclaimErr := r.reclaim(ctx, p)
+	reclaimErr := r.reclaimUnretainedGenerations(ctx, p)
 	var tokenErr error
 	p.currentUserDataReady, tokenErr = r.reissueRetainedTokens(ctx, cr, owner)
 	p.observedGen = cr.Generation
@@ -156,7 +156,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// reconcile requeues and decides again on the newer status.
 	var generateErr error
 	if cr.Status.Current.RolloutGeneration == p.committedGen {
-		generateErr = r.generate(ctx, p)
+		generateErr = r.generatePayload(ctx, p)
 	}
 
 	if err := errors.Join(reclaimErr, tokenErr, generateErr); err != nil {
@@ -168,9 +168,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: r.tokenRefreshInterval()}, nil
 }
 
-// teardown frees every store entry of a deleted CR, then removes the store-cleanup finalizer. The
+// freeStoreOnDeletion frees every store entry of a deleted CR, then removes the store-cleanup finalizer. The
 // userData Secrets are CR-owned and are garbage-collected with the CR.
-func (r *Reconciler) teardown(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef) error {
+func (r *Reconciler) freeStoreOnDeletion(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef) error {
 	if !controllerutil.ContainsFinalizer(cr, storeCleanupFinalizer) {
 		return nil
 	}
@@ -190,27 +190,27 @@ func (r *Reconciler) ensureFinalizer(ctx context.Context, cr *hyperv1.IgnitionPa
 	return r.Update(ctx, cr)
 }
 
-// generate reads and validates the inputs the CR names, then acts on them as nextAction decides. An
+// generatePayload reads and validates the inputs the CR names, then acts on them as nextAction decides. An
 // input failure is recorded as PayloadGenerated=False for the processed spec generation, so a
 // consumer gated on observedGeneration can still write the fix.
-func (r *Reconciler) generate(ctx context.Context, p *reconcilePass) error {
-	in, err := r.collectInputs(ctx, p.cr)
+func (r *Reconciler) generatePayload(ctx context.Context, p *reconcilePass) error {
+	in, err := r.collectGenerationInputs(ctx, p.cr)
 	if err != nil {
 		return r.recordGenerationFailure(ctx, p, err)
 	}
 	switch nextAction(p.cr, in.rolloutHash) {
 	case actionRollout:
-		return r.rollout(ctx, p, in)
+		return r.rolloutNewGeneration(ctx, p, in)
 	case actionRebaseline:
-		return r.rebaseline(ctx, p, in)
+		return r.rebaselineRolloutHash(ctx, p, in)
 	case actionWaitWhilePaused:
 		return r.waitWhilePaused(ctx, p)
 	default:
-		return r.refresh(ctx, p, in)
+		return r.refreshCurrentGeneration(ctx, p, in)
 	}
 }
 
-// action is what generate does with a valid set of inputs.
+// action is what generatePayload does with a valid set of inputs.
 type action int
 
 const (
@@ -224,7 +224,7 @@ const (
 	actionWaitWhilePaused
 )
 
-// nextAction decides what generate does with inputs whose rollout hash is rolloutHash:
+// nextAction decides what generatePayload does with inputs whose rollout hash is rolloutHash:
 //
 //	status.current                          Active              RolloutsPaused
 //	no generation yet                       rollout             wait
@@ -252,7 +252,7 @@ func nextAction(cr *hyperv1.IgnitionPayload, rolloutHash string) action {
 	}
 }
 
-// rollout advances rolloutGeneration in two steps, so no failure leaves status naming a generation
+// rolloutNewGeneration advances rolloutGeneration in two steps, so no failure leaves status naming a generation
 // whose payload or userData Secret is missing:
 //
 //   - prepare: render and store the new generation and author its userData Secret. Both are
@@ -265,7 +265,7 @@ func nextAction(cr *hyperv1.IgnitionPayload, rolloutHash string) action {
 // A generation that falls below the committed floor is freed by the next reconcile's reclaim. If the
 // commit is aborted (see commitIfSpecUnchanged), the prepared generation stays in the store above
 // current, and the next rollout reuses or overwrites it.
-func (r *Reconciler) rollout(ctx context.Context, p *reconcilePass, in generationInputs) error {
+func (r *Reconciler) rolloutNewGeneration(ctx context.Context, p *reconcilePass, in generationInputs) error {
 	newGen := p.committedGen + 1
 	if _, err := r.Generator.ensurePayload(ctx, p.owner, newGen, in.identityHash, in.render); err != nil {
 		return r.recordGenerationFailure(ctx, p, retryableFailure(hyperv1.IgnitionPayloadRenderFailedReason, err))
@@ -282,7 +282,7 @@ func (r *Reconciler) rollout(ctx context.Context, p *reconcilePass, in generatio
 			RolloutGeneration: newGen,
 		}
 		cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
-		setRetention(cr)
+		setRetentionStatus(cr)
 		apimeta.SetStatusCondition(&cr.Status.Conditions, metav1.Condition{
 			Type: hyperv1.IgnitionPayloadIgnitionReachedCondition, Status: metav1.ConditionFalse,
 			Reason: hyperv1.IgnitionPayloadNewGenerationReason, Message: "a new payload generation has not yet been reached by a node",
@@ -291,17 +291,17 @@ func (r *Reconciler) rollout(ctx context.Context, p *reconcilePass, in generatio
 	})
 }
 
-// rebaseline rewrites the stored rollout hash to the binary's formula without advancing
+// rebaselineRolloutHash rewrites the stored rollout hash to the binary's formula without advancing
 // rolloutGeneration. Serving identity (the store entry, the userData Secret, the node header) is
 // keyed on the generation, not the hash, so a rebaseline never orphans a live payload.
-func (r *Reconciler) rebaseline(ctx context.Context, p *reconcilePass, in generationInputs) error {
+func (r *Reconciler) rebaselineRolloutHash(ctx context.Context, p *reconcilePass, in generationInputs) error {
 	return r.commitIfSpecUnchanged(ctx, p, func(cr *hyperv1.IgnitionPayload) {
 		cr.Status.Current.RolloutHash = in.rolloutHash
 		cr.Status.RolloutHashVersion = rolloutHashFormulaVersion
 	})
 }
 
-// refresh handles unchanged rollout inputs: it makes the current generation's stored bytes match
+// refreshCurrentGeneration handles unchanged rollout inputs: it makes the current generation's stored bytes match
 // the payload identity, re-rendering in place after a management-side or credential-content
 // change, and records the identity in status.current.configHash. It never advances
 // rolloutGeneration.
@@ -309,7 +309,7 @@ func (r *Reconciler) rebaseline(ctx context.Context, p *reconcilePass, in genera
 // ensurePayload compares against the store's recorded hash, not status, so it also repairs a store
 // entry that diverged from status (for example a late Put from an overlapping leader). When the
 // store already matches, it costs one store read and no render.
-func (r *Reconciler) refresh(ctx context.Context, p *reconcilePass, in generationInputs) error {
+func (r *Reconciler) refreshCurrentGeneration(ctx context.Context, p *reconcilePass, in generationInputs) error {
 	if _, err := r.Generator.ensurePayload(ctx, p.owner, p.committedGen, in.identityHash, in.render); err != nil {
 		return r.recordGenerationFailure(ctx, p, retryableFailure(hyperv1.IgnitionPayloadRenderFailedReason, err))
 	}

@@ -41,7 +41,7 @@ func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore
 		return false, err
 	}
 
-	payload, err := g.render(ctx, in)
+	payload, err := g.renderPayload(ctx, in)
 	if err != nil {
 		return false, err
 	}
@@ -51,7 +51,7 @@ func (g *payloadGenerator) ensurePayload(ctx context.Context, owner payloadstore
 	return true, nil
 }
 
-func (g *payloadGenerator) render(ctx context.Context, in genInputs) ([]byte, error) {
+func (g *payloadGenerator) renderPayload(ctx context.Context, in genInputs) ([]byte, error) {
 	return g.provider.GetPayload(ctx, in.releaseImage, in.customConfig, in.pullSecretHash,
 		in.trustBundleHash, in.hcConfigurationHash, in.osImageStream, in.cloudConfigHash)
 }

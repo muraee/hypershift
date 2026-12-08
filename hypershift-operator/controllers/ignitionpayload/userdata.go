@@ -97,7 +97,7 @@ func (r *Reconciler) ensureUserDataSecret(ctx context.Context, cr *hyperv1.Ignit
 			userDataDisableTemplatingKey: []byte(base64.StdEncoding.EncodeToString([]byte("true"))),
 			userDataValueKey:             value,
 		}
-		secret.Annotations[tokenIssuedAtAnnotation] = r.clock().Format(time.RFC3339)
+		secret.Annotations[tokenIssuedAtAnnotation] = r.currentTime().Format(time.RFC3339)
 		return nil
 	})
 	if err != nil {
@@ -117,7 +117,7 @@ func (r *Reconciler) tokenFresh(secret *corev1.Secret) bool {
 	if err != nil {
 		return false
 	}
-	return r.clock().Sub(issued) < r.tokenRefreshInterval()
+	return r.currentTime().Sub(issued) < r.tokenRefreshInterval()
 }
 
 func (r *Reconciler) tokenTTL() time.Duration {
@@ -133,7 +133,7 @@ func (r *Reconciler) tokenRefreshInterval() time.Duration {
 	return r.tokenTTL() / 2
 }
 
-func (r *Reconciler) clock() time.Time {
+func (r *Reconciler) currentTime() time.Time {
 	if r.now != nil {
 		return r.now()
 	}

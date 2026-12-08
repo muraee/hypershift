@@ -45,7 +45,7 @@ func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *reconcilePa
 		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
 		Status:             metav1.ConditionFalse,
 		Reason:             failure.reason,
-		Message:            conditionMessage(failure),
+		Message:            truncatedConditionMessage(failure),
 		ObservedGeneration: p.observedGen,
 	})
 	switch {
@@ -64,9 +64,9 @@ func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *reconcilePa
 // spec generation it was processed for — unacknowledged.
 const maxConditionMessageLength = 4096
 
-// conditionMessage returns err's text bounded to maxConditionMessageLength characters. The
+// truncatedConditionMessage returns err's text bounded to maxConditionMessageLength characters. The
 // reconcile still returns the full error, so the controller logs it in full.
-func conditionMessage(err error) string {
+func truncatedConditionMessage(err error) string {
 	const suffix = "... (truncated; see the ignition-payload-controller logs for the full error)"
 	msg := []rune(err.Error())
 	if len(msg) <= maxConditionMessageLength {

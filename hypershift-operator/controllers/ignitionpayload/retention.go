@@ -33,11 +33,11 @@ func retainedFloor(retired, current int64) int64 {
 	return min(max(floor, 1), current)
 }
 
-// setRetention raises status.oldestRetainedRolloutGeneration to the floor the watermark and cap
+// setRetentionStatus raises status.oldestRetainedRolloutGeneration to the floor the watermark and cap
 // require for status.current, never lowering it (a stale watermark read by an overlapping leader
 // cannot move it back), and sets RetentionLimitExceeded: True while the cap holds the floor above the
 // watermark, i.e. generations the consumer has not released have been (or are about to be) freed.
-func setRetention(cr *hyperv1.IgnitionPayload) {
+func setRetentionStatus(cr *hyperv1.IgnitionPayload) {
 	current := cr.Status.Current.RolloutGeneration
 	if current == 0 {
 		return
@@ -57,57 +57,57 @@ func setRetention(cr *hyperv1.IgnitionPayload) {
 	apimeta.SetStatusCondition(&cr.Status.Conditions, cond)
 }
 
-// reclaim frees every generation below the committed retention floor, then commits a higher floor
+// reclaimUnretainedGenerations frees every generation below the committed retention floor, then commits a higher floor
 // if the consumer's watermark moved. It needs no generation inputs, so it never waits on a healthy
 // config. A generation is freed only by a reconcile whose authoritative read already has it below
 // the floor, so a generation released by a floor commit is freed by the next reconcile, which that
 // commit's own watch event drives. The floor is raised even when the sweep fails: raising it does
 // not depend on the sweep, which the next reconcile retries.
-func (r *Reconciler) reclaim(ctx context.Context, p *reconcilePass) error {
-	sweepErr := r.sweepOrphans(ctx, p.owner, p.cr)
-	floorErr := r.advanceFloor(ctx, p.cr, p.committedGen)
+func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, p *reconcilePass) error {
+	sweepErr := r.freeUnretainedGenerations(ctx, p.owner, p.cr)
+	floorErr := r.advanceRetentionFloor(ctx, p.cr, p.committedGen)
 	return errors.Join(sweepErr, floorErr)
 }
 
-// advanceFloor commits a higher retention floor once the consumer's watermark has moved (or records
-// the floor for a status that has none yet). Like rollout it is commit-first: it only raises the
-// floor; the next reconcile's sweepOrphans frees the released payloads and userData Secrets, so status
+// advanceRetentionFloor commits a higher retention floor once the consumer's watermark has moved (or records
+// the floor for a status that has none yet). Like rolloutNewGeneration it is commit-first: it only raises the
+// floor; the next reconcile's freeUnretainedGenerations frees the released payloads and userData Secrets, so status
 // never names a generation that has already been deleted.
-func (r *Reconciler) advanceFloor(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen int64) error {
+func (r *Reconciler) advanceRetentionFloor(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen int64) error {
 	if committedGen == 0 {
 		return nil
 	}
 	desired := cr.DeepCopy()
-	setRetention(desired)
+	setRetentionStatus(desired)
 	if equality.Semantic.DeepEqual(desired.Status, cr.Status) {
 		return nil
 	}
 	return r.commitStatus(ctx, cr, committedGen, func() error {
-		setRetention(cr)
+		setRetentionStatus(cr)
 		return nil
 	})
 }
 
-// reclaimable reports whether generation g may be freed given committed status: only a generation
+// belowRetentionFloor reports whether generation g may be freed given committed status: only a generation
 // below status.oldestRetainedRolloutGeneration. Every generation from the floor through current is
 // advertised and kept. A generation above current is kept too: generations only increase and a
 // rollout always prepares current+1, so anything above current is an uncommitted prepare that the next
 // rollout reuses (skipping a re-render when its inputs match) or overwrites — at most one such
 // generation can exist, so keeping it is bounded. A status without a floor frees nothing; the same
-// reconcile's advanceFloor records one.
-func reclaimable(cr *hyperv1.IgnitionPayload, g int64) bool {
+// reconcile's advanceRetentionFloor records one.
+func belowRetentionFloor(cr *hyperv1.IgnitionPayload, g int64) bool {
 	return g < cr.Status.OldestRetainedRolloutGeneration
 }
 
-// sweepOrphans is the reclaim step, run once at the start of every reconcile against the
+// freeUnretainedGenerations is the reclaim step, run once at the start of every reconcile against the
 // authoritative read: it deletes every store entry for owner and every CR-controlled userData Secret
-// whose generation committed status no longer needs (see reclaimable). It is the only place
-// generations are freed outside teardown, so eviction (rollout), retirement, and abandoned generations
+// whose generation committed status no longer needs (see belowRetentionFloor). It is the only place
+// generations are freed outside freeStoreOnDeletion, so eviction (rollout), retirement, and abandoned generations
 // are all reclaimed the same way, and always by a reconcile whose committed status has already
 // stopped naming them. It is level-triggered, single-active (the manager is leader-elected), and
 // scoped to the one CR being reconciled.
-func (r *Reconciler) sweepOrphans(ctx context.Context, owner payloadstore.OwnerRef, cr *hyperv1.IgnitionPayload) error {
-	if err := r.sweepOrphanedUserDataSecrets(ctx, cr); err != nil {
+func (r *Reconciler) freeUnretainedGenerations(ctx context.Context, owner payloadstore.OwnerRef, cr *hyperv1.IgnitionPayload) error {
+	if err := r.deleteUnretainedUserDataSecrets(ctx, cr); err != nil {
 		return err
 	}
 	gens, err := r.Store.ListByOwner(ctx, owner)
@@ -115,7 +115,7 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, owner payloadstore.OwnerR
 		return err
 	}
 	for _, g := range gens {
-		if reclaimable(cr, g) {
+		if belowRetentionFloor(cr, g) {
 			if err := r.Store.Delete(ctx, owner, g); err != nil {
 				return err
 			}
@@ -124,14 +124,14 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, owner payloadstore.OwnerR
 	return nil
 }
 
-// sweepOrphanedUserDataSecrets deletes the userData Secrets this CR controls whose generation is
-// reclaimable. Ownership is matched by the controller reference (the CR's UID) rather than by name,
+// deleteUnretainedUserDataSecrets deletes the userData Secrets this CR controls whose generation is
+// belowRetentionFloor. Ownership is matched by the controller reference (the CR's UID) rather than by name,
 // since <name>-<generation> names of different CRs can overlap; the generation is parsed from the
 // name, and a CR-controlled Secret that is not named <name>-<generation> is not a userData Secret this
 // controller authored and is left alone. The List is served from the namespace cache; that is safe
 // because the keep-set comes from committed status, so a lagging cache can only defer a deletion to
 // the next reconcile, never delete a referenced Secret.
-func (r *Reconciler) sweepOrphanedUserDataSecrets(ctx context.Context, cr *hyperv1.IgnitionPayload) error {
+func (r *Reconciler) deleteUnretainedUserDataSecrets(ctx context.Context, cr *hyperv1.IgnitionPayload) error {
 	secrets := &corev1.SecretList{}
 	if err := r.List(ctx, secrets, client.InNamespace(cr.Namespace)); err != nil {
 		return err
@@ -142,7 +142,7 @@ func (r *Reconciler) sweepOrphanedUserDataSecrets(ctx context.Context, cr *hyper
 			continue
 		}
 		g, ok := userDataSecretGeneration(cr.Name, secret.Name)
-		if !ok || !reclaimable(cr, g) {
+		if !ok || !belowRetentionFloor(cr, g) {
 			continue
 		}
 		if err := r.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {

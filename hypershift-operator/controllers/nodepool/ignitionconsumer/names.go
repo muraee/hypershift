@@ -44,11 +44,11 @@ func haproxyConfigMapName(crName string) string {
 // always holds that content: the set of names the spec references fully identifies the NTO output
 // the pool uses, and checking that those copies exist is a complete integrity check.
 func ntoCopyName(crName string, source corev1.ConfigMap) string {
-	return netutil.ShortenName(ntoCopyPrefix+source.GetName()+"-"+dataDigest(source.Data), crName, validation.DNS1123SubdomainMaxLength)
+	return netutil.ShortenName(ntoCopyPrefix+source.GetName()+"-"+configMapDataDigest(source.Data), crName, validation.DNS1123SubdomainMaxLength)
 }
 
-// dataDigest is a short, collision-resistant digest of ConfigMap data, independent of key order.
-func dataDigest(data map[string]string) string {
+// configMapDataDigest is a short, collision-resistant digest of ConfigMap data, independent of key order.
+func configMapDataDigest(data map[string]string) string {
 	keys := make([]string, 0, len(data))
 	for k := range data {
 		keys = append(keys, k)

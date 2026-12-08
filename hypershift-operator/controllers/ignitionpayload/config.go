@@ -63,11 +63,11 @@ func resolveAndValidate(ctx context.Context, rolloutReader, mgmtReader client.Re
 		return ResolvedConfig{}, err
 	}
 
-	rollout, err := parse(rolloutCMs)
+	rollout, err := parseConfigManifests(rolloutCMs)
 	if err != nil {
 		return ResolvedConfig{}, &validationError{err}
 	}
-	mgmt, err := parse(mgmtCMs)
+	mgmt, err := parseConfigManifests(mgmtCMs)
 	if err != nil {
 		return ResolvedConfig{}, &validationError{err}
 	}
@@ -95,9 +95,9 @@ func getConfigMaps(ctx context.Context, c client.Reader, ns string, refs []hyper
 	return out, nil
 }
 
-// parse loops over a slice of ConfigMaps and returns the concatenated content of their
+// parseConfigManifests loops over a slice of ConfigMaps and returns the concatenated content of their
 // MCO-consumable manifests, defaulted/validated and sorted for a deterministic hash input.
-func parse(configs []corev1.ConfigMap) (string, error) {
+func parseConfigManifests(configs []corev1.ConfigMap) (string, error) {
 	var errors []error
 	var allConfigPlainText []string
 

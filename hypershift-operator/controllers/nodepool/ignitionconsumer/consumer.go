@@ -64,9 +64,9 @@ func AdvanceRetiredRolloutGeneration(ctx context.Context, c client.Client, cr *h
 	return nil
 }
 
-// rolloutInputs combines the caller's additionalRolloutInputs with the global-config term,
+// joinAdditionalRolloutInputs combines the caller's additionalRolloutInputs with the global-config term,
 // comma-separated like the endpoint identity terms.
-func rolloutInputs(additional, globalConfig string) string {
+func joinAdditionalRolloutInputs(additional, globalConfig string) string {
 	if additional == "" {
 		return globalConfig
 	}
@@ -131,7 +131,7 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	if err != nil {
 		return "", err
 	}
-	cr, err := p.getCR(ctx)
+	cr, err := p.getIgnitionPayload(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -139,7 +139,7 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	if err != nil {
 		return "", err
 	}
-	desired := p.desired(nto)
+	desired := p.buildDesiredState(nto)
 
 	// A new CR is created paused, because its ConfigMaps need it as their owner; its first write pass
 	// writes them and unpauses it.
@@ -153,7 +153,7 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		return "", err
 	}
 	if created {
-		return "", p.writePass(ctx, cr, desired)
+		return "", p.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	// The generator does not report a paused spec as processed, so an interrupted write pass is
@@ -169,16 +169,16 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		// The pool rolls for another reason anyway: take NTO's current output with it, rather than
 		// leaving a deferred control-plane-only re-render for a later rollout. A change that does not
 		// roll the pool (a metadata repair, a management ConfigMap reference) keeps the deferral.
-		desired = p.desired(adoptWithRollout(nodePool.GetName(), in.NTOConfigs))
+		desired = p.buildDesiredState(takeLiveNTOOutput(nodePool.GetName(), in.NTOConfigs))
 	}
 	if isPaused(cr) || changes.rollout || changes.other {
-		return "", p.writePass(ctx, cr, desired)
+		return "", p.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
 		return "", nil
 	}
-	return p.currentUserData(ctx, cr)
+	return p.currentUserDataSecretName(ctx, cr)
 }
 
 // consumerPass is what one consumer Reconcile works on.
@@ -225,8 +225,8 @@ func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.Pa
 	}, nil
 }
 
-// getCR returns the NodePool's IgnitionPayload, or nil if it does not exist yet.
-func (p *consumerPass) getCR(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
+// getIgnitionPayload returns the NodePool's IgnitionPayload, or nil if it does not exist yet.
+func (p *consumerPass) getIgnitionPayload(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
 	cr := &hyperv1.IgnitionPayload{}
 	if err := p.c.Get(ctx, client.ObjectKey{Namespace: p.hcpNamespace, Name: p.nodePool.GetName()}, cr); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -244,15 +244,15 @@ type desiredState struct {
 	spec       hyperv1.IgnitionPayloadSpec
 }
 
-// desired builds the state a write pass would write with the given NTO decision.
-func (p *consumerPass) desired(nto ntoDecision) desiredState {
+// buildDesiredState builds the state a write pass would write with the given NTO decision.
+func (p *consumerPass) buildDesiredState(nto ntoDecision) desiredState {
 	proj := buildProjection(p.nodePool.GetName(), p.in.UserConfigs, p.coreConfig, nto.set, p.in.HAProxyRaw)
 	spec := ignitionPayloadSpec(p.nodePool, p.hc, proj.rolloutRefs, proj.mgmtRefs, p.in.OSStream,
-		rolloutInputs(p.in.AdditionalRolloutInputs, p.globalConfigInput))
+		joinAdditionalRolloutInputs(p.in.AdditionalRolloutInputs, p.globalConfigInput))
 	return desiredState{nto: nto, projection: proj, spec: spec}
 }
 
-// writePass writes a full set of rollout inputs under a pause: spec.reconciliation=RolloutsPaused,
+// writeInputsUnderPause writes a full set of rollout inputs under a pause: spec.reconciliation=RolloutsPaused,
 // every rollout ConfigMap, then the spec, metadata, and reconciliation=Active in one Update. The management ConfigMaps are
 // written before it, outside the pause: they never feed the rollout hash.
 //
@@ -261,7 +261,7 @@ func (p *consumerPass) desired(nto ntoDecision) desiredState {
 // live CR was unpaused) fails with a conflict before any rollout ConfigMap is written, instead of
 // writing them to an unpaused CR the generator may render mid-write. Against a current CR that is
 // already paused, it is a no-op.
-func (p *consumerPass) writePass(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
+func (p *consumerPass) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
 	if err := pauseIgnitionPayloadCR(ctx, p.c, cr); err != nil {
 		return err
 	}
@@ -307,7 +307,7 @@ type writeChanges struct {
 // and in its rollout and NTO ConfigMaps.
 func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) (writeChanges, error) {
 	var changes writeChanges
-	want, have := desiredSpec(cr, desired.spec), cr.Spec
+	want, have := withUnownedSpecFields(cr, desired.spec), cr.Spec
 	if !equality.Semantic.DeepEqual(want.ManagementConfigMaps, have.ManagementConfigMaps) {
 		changes.other = true
 	}
@@ -316,11 +316,11 @@ func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionP
 	if !equality.Semantic.DeepEqual(want, have) {
 		changes.rollout = true
 	}
-	if setCRMetadata(cr.DeepCopy(), p.nodePool, desired.nto.annotations) {
+	if setIgnitionPayloadMetadata(cr.DeepCopy(), p.nodePool, desired.nto.annotations) {
 		changes.other = true
 	}
 	for _, writes := range []map[string]map[string]string{desired.projection.rolloutWrites, desired.projection.ntoWrites} {
-		state, err := configMapsState(ctx, p.c, p.hcpNamespace, cr, writes)
+		state, err := compareConfigMaps(ctx, p.c, p.hcpNamespace, cr, writes)
 		if err != nil {
 			return writeChanges{}, err
 		}
@@ -330,11 +330,11 @@ func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionP
 	return changes, nil
 }
 
-// currentUserData returns status.current's userData Secret name for the caller to point machines at.
+// currentUserDataSecretName returns status.current's userData Secret name for the caller to point machines at.
 // For InPlace pools it first writes the byte-compatible legacy Secret the HCCO reads directly (no
 // HTTP fetch), pairing status.current's payload with the consumer's ReleaseVersion. That pairing is
 // only correct for a payload generated from the latest spec, which the caller has checked.
-func (p *consumerPass) currentUserData(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
+func (p *consumerPass) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
 	if err := reconcileLegacyInPlaceSecret(ctx, p.c, p.store, p.in.MachineSetName,
 		p.nodePool.Spec.Management.UpgradeType, p.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
 		return "", err
@@ -356,11 +356,11 @@ func payloadGeneratedForSpec(cr *hyperv1.IgnitionPayload) bool {
 	return generatorObservedSpec(cr) && apimeta.IsStatusConditionTrue(cr.Status.Conditions, hyperv1.IgnitionPayloadPayloadGeneratedCondition)
 }
 
-// Finalize removes the consumer finalizer from the NodePool's IgnitionPayload
+// RemoveConsumerFinalizer removes the consumer finalizer from the NodePool's IgnitionPayload
 // CR so it (and its owned ConfigMaps + the generator-authored userData Secrets, via owner-reference
 // garbage collection, once the generator's store-cleanup finalizer also clears) can be reclaimed.
 // Other controllers' finalizers are left intact. An absent CR is a no-op.
-func Finalize(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string) error {
+func RemoveConsumerFinalizer(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string) error {
 	cr := &hyperv1.IgnitionPayload{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: hcpNamespace, Name: nodePoolName}, cr); err != nil {
 		if apierrors.IsNotFound(err) {

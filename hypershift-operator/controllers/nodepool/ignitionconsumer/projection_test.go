@@ -106,7 +106,7 @@ func TestUserConfigCopyName(t *testing.T) {
 }
 
 // TestWriteConfigMaps pins that projected ConfigMaps are written CR-owned in the HCP namespace and
-// that configMapsState reports a pass with nothing to change, and a content change apart from an
+// that compareConfigMaps reports a pass with nothing to change, and a content change apart from an
 // ownership-only one.
 func TestWriteConfigMaps(t *testing.T) {
 	g := NewWithT(t)
@@ -119,7 +119,7 @@ func TestWriteConfigMaps(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(api.Scheme).Build()
 	p := testProjection(testUserConfigs)
 
-	state, err := configMapsState(ctx, c, hcpNS, owner, p.rolloutWrites)
+	state, err := compareConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(state.contentMatches).To(BeFalse(), "missing ConfigMaps do not carry the desired content")
 
@@ -142,20 +142,20 @@ func TestWriteConfigMaps(t *testing.T) {
 		g.Expect(cm.Data).To(Equal(data))
 		g.Expect(metav1.IsControlledBy(cm, owner)).To(BeTrue())
 	}
-	state, err = configMapsState(ctx, c, hcpNS, owner, p.rolloutWrites)
+	state, err = compareConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(state).To(Equal(configMapState{contentMatches: true, controlled: true}))
 
 	// A content change is detected.
 	changed := testProjection([]corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "user-mc", Namespace: "clusters"}, Data: map[string]string{configDataKey: "user-data-v2"}}})
-	state, err = configMapsState(ctx, c, hcpNS, owner, changed.rolloutWrites)
+	state, err = compareConfigMaps(ctx, c, hcpNS, owner, changed.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(state).To(Equal(configMapState{contentMatches: false, controlled: true}))
 
 	// A lost controller reference is an ownership-only change: the content still matches.
 	userCopy.OwnerReferences = nil
 	g.Expect(c.Update(ctx, userCopy)).To(Succeed())
-	state, err = configMapsState(ctx, c, hcpNS, owner, p.rolloutWrites)
+	state, err = compareConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(state).To(Equal(configMapState{contentMatches: true, controlled: false}))
 }

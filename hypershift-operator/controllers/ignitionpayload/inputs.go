@@ -28,10 +28,10 @@ type generationInputs struct {
 	render       genInputs
 }
 
-// collectInputs reads the inputs the CR names, validates its config, and computes the hashes. Every
+// collectGenerationInputs reads the inputs the CR names, validates its config, and computes the hashes. Every
 // failure is recorded as PayloadGenerated=False. A read failure is retried, because the referenced
 // object may not exist yet. An invalid config is not, because only a spec change can fix it.
-func (r *Reconciler) collectInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (generationInputs, *generationError) {
+func (r *Reconciler) collectGenerationInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (generationInputs, *generationError) {
 	pullSecret, err := r.readSecretKey(ctx, cr.Namespace, cr.Spec.PullSecret.Name, corev1.DockerConfigJsonKey)
 	if err != nil {
 		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)

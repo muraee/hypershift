@@ -98,10 +98,10 @@ type configMapState struct {
 	controlled bool
 }
 
-// configMapsState compares every ConfigMap in writes with the desired data and owner. Together the
+// compareConfigMaps compares every ConfigMap in writes with the desired data and owner. Together the
 // two results are the comparison CreateOrUpdate makes, so a pass whose inputs did not change performs
 // no writes; they are reported separately because only a content change rolls the pool.
-func configMapsState(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (configMapState, error) {
+func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (configMapState, error) {
 	state := configMapState{contentMatches: true, controlled: true}
 	for name, data := range writes {
 		cm := &corev1.ConfigMap{}
