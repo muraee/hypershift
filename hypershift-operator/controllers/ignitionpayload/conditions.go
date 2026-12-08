@@ -35,11 +35,9 @@ func retryableFailure(reason string, err error) *generationError {
 	return &generationError{reason: reason, err: err, retry: true}
 }
 
-// recordGenerationFailure records PayloadGenerated=False for the spec generation this reconcile
-// processed and returns the error to retry, if any. Recording the observed generation lets a
-// consumer that gates its writes on observedGeneration write the spec that fixes the failure (for
-// example one that drops a reference to a deleted ConfigMap, or corrects a config the render
-// rejects). status.current is left untouched and stays servable.
+// recordGenerationFailure records PayloadGenerated=False for the processed spec generation (see
+// "Observed generation" in the package doc) and returns the error to retry, if any. status.current
+// is left untouched and stays servable.
 func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *generatorReconcile, failure *generationError) error {
 	patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, p.cr, &p.cr.Status.Conditions, metav1.Condition{
 		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,

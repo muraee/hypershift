@@ -57,22 +57,20 @@ func setRetentionStatus(cr *hyperv1.IgnitionPayload) {
 	apimeta.SetStatusCondition(&cr.Status.Conditions, cond)
 }
 
-// reclaimUnretainedGenerations frees every generation below the committed retention floor, then commits a higher floor
-// if the consumer's watermark moved. It needs no generation inputs, so it never waits on a healthy
-// config. A generation is freed only by a reconcile whose authoritative read already has it below
-// the floor, so a generation released by a floor commit is freed by the next reconcile, which that
-// commit's own watch event drives. The floor is raised even when the sweep fails: raising it does
-// not depend on the sweep, which the next reconcile retries.
+// reclaimUnretainedGenerations frees every generation below the committed retention floor, then
+// commits a higher floor if the consumer's watermark moved. A generation released by that commit is
+// freed by the next reconcile, which the commit's own watch event drives (see "Prepare, then
+// commit" in the package doc). The floor is raised even when freeing fails, which the next
+// reconcile retries.
 func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, p *generatorReconcile) error {
 	sweepErr := r.freeUnretainedGenerations(ctx, p.owner, p.cr)
 	floorErr := r.advanceRetentionFloor(ctx, p.cr, p.committedGen)
 	return errors.Join(sweepErr, floorErr)
 }
 
-// advanceRetentionFloor commits a higher retention floor once the consumer's watermark has moved (or records
-// the floor for a status that has none yet). Like rolloutNewGeneration it is commit-first: it only raises the
-// floor; the next reconcile's freeUnretainedGenerations frees the released payloads and userData Secrets, so status
-// never names a generation that has already been deleted.
+// advanceRetentionFloor commits a higher retention floor once the consumer's watermark has moved,
+// or records the floor for a status that has none yet. It only raises the floor; the next reconcile
+// frees the generations below it.
 func (r *Reconciler) advanceRetentionFloor(ctx context.Context, cr *hyperv1.IgnitionPayload, committedGen int64) error {
 	if committedGen == 0 {
 		return nil
@@ -88,24 +86,17 @@ func (r *Reconciler) advanceRetentionFloor(ctx context.Context, cr *hyperv1.Igni
 	})
 }
 
-// belowRetentionFloor reports whether generation g may be freed given committed status: only a generation
-// below status.oldestRetainedRolloutGeneration. Every generation from the floor through current is
-// advertised and kept. A generation above current is kept too: generations only increase and a
-// rollout always prepares current+1, so anything above current is an uncommitted prepare that the next
-// rollout reuses (skipping a re-render when its inputs match) or overwrites — at most one such
-// generation can exist, so keeping it is bounded. A status without a floor frees nothing; the same
-// reconcile's advanceRetentionFloor records one.
+// belowRetentionFloor reports whether committed status no longer retains generation g. A generation
+// above current is retained too: a rollout always prepares current+1, so it is an uncommitted
+// prepare that the next rollout reuses or overwrites, and at most one can exist. A status without a
+// floor frees nothing.
 func belowRetentionFloor(cr *hyperv1.IgnitionPayload, g int64) bool {
 	return g < cr.Status.OldestRetainedRolloutGeneration
 }
 
-// freeUnretainedGenerations is the reclaim step, run once at the start of every reconcile against the
-// authoritative read: it deletes every store entry for owner and every CR-controlled userData Secret
-// whose generation committed status no longer needs (see belowRetentionFloor). It is the only place
-// generations are freed outside freeStoreOnDeletion, so eviction (rollout), retirement, and abandoned generations
-// are all reclaimed the same way, and always by a reconcile whose committed status has already
-// stopped naming them. It is level-triggered, single-active (the manager is leader-elected), and
-// scoped to the one CR being reconciled.
+// freeUnretainedGenerations deletes the userData Secrets and store entries of every generation
+// below the retention floor. Outside deletion, it is the only place generations are freed, so
+// evicted, retired, and abandoned generations are all freed the same way.
 func (r *Reconciler) freeUnretainedGenerations(ctx context.Context, owner payloadstore.OwnerRef, cr *hyperv1.IgnitionPayload) error {
 	if err := r.deleteUnretainedUserDataSecrets(ctx, cr); err != nil {
 		return err
@@ -125,12 +116,10 @@ func (r *Reconciler) freeUnretainedGenerations(ctx context.Context, owner payloa
 }
 
 // deleteUnretainedUserDataSecrets deletes the userData Secrets this CR controls whose generation is
-// belowRetentionFloor. Ownership is matched by the controller reference (the CR's UID) rather than by name,
-// since <name>-<generation> names of different CRs can overlap; the generation is parsed from the
-// name, and a CR-controlled Secret that is not named <name>-<generation> is not a userData Secret this
-// controller authored and is left alone. The List is served from the namespace cache; that is safe
-// because the keep-set comes from committed status, so a lagging cache can only defer a deletion to
-// the next reconcile, never delete a referenced Secret.
+// below the retention floor. Ownership is matched by controller reference, because
+// <name>-<generation> names of different CRs can overlap, and a CR-controlled Secret not named
+// <name>-<generation> is left alone. Listing from the cache is safe: the floor comes from committed
+// status, so a lagging cache can only defer a deletion.
 func (r *Reconciler) deleteUnretainedUserDataSecrets(ctx context.Context, cr *hyperv1.IgnitionPayload) error {
 	secrets := &corev1.SecretList{}
 	if err := r.List(ctx, secrets, client.InNamespace(cr.Namespace)); err != nil {

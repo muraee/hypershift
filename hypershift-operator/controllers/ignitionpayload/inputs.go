@@ -20,17 +20,17 @@ import (
 // key GetPayload reads and hashes.
 const trustBundleKey = "ca-bundle.crt"
 
-// generationInputs is what generate acts on: the two hashes of the CR's inputs and the arguments to
-// render the payload from them.
+// generationInputs is what generatePayload acts on: the two hashes of the CR's inputs and the
+// arguments to render the payload from them.
 type generationInputs struct {
 	identityHash string
 	rolloutHash  string
 	render       renderInputs
 }
 
-// collectGenerationInputs reads the inputs the CR names, validates its config, and computes the hashes. Every
-// failure is recorded as PayloadGenerated=False. A read failure is retried, because the referenced
-// object may not exist yet. An invalid config is not, because only a spec change can fix it.
+// collectGenerationInputs reads the inputs the CR names, validates its config, and computes the
+// hashes. A read failure is retried, because the referenced object may not exist yet. An invalid
+// config is not, because only a spec change can fix it.
 func (r *Reconciler) collectGenerationInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (generationInputs, *generationError) {
 	pullSecret, err := r.readSecretKey(ctx, cr.Namespace, cr.Spec.PullSecret.Name, corev1.DockerConfigJsonKey)
 	if err != nil {
@@ -127,12 +127,11 @@ func readConfigMapKey(ctx context.Context, reader client.Reader, ns, name, key s
 	return []byte(cm.Data[key]), nil
 }
 
-// getHostedControlPlane returns the single HostedControlPlane in the controller's namespace. Each
-// PayloadController instance is scoped to one HCP namespace, so exactly one is expected; its absence
-// is transient (requeue). Reading the in-namespace HCP keeps the generator consumer-agnostic — it is
-// a namespace-level fact, not a back-reference to any one consumer's NodePool.
+// getHostedControlPlane returns the HostedControlPlane in the controller's namespace, read uncached
+// (see "Committed-status reads" in the package doc). Each controller instance serves one HCP
+// namespace, so exactly one is expected, and its absence is transient. Reading it from the
+// namespace, not through the consumer, keeps the generator consumer-agnostic.
 func (r *Reconciler) getHostedControlPlane(ctx context.Context) (*hyperv1.HostedControlPlane, error) {
-	// Uncached: see Reconciler.APIReader.
 	list := &hyperv1.HostedControlPlaneList{}
 	if err := r.APIReader.List(ctx, list, client.InNamespace(r.Namespace)); err != nil {
 		return nil, err

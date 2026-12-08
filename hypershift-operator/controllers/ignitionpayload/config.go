@@ -43,16 +43,13 @@ type ResolvedConfig struct {
 	ManagementManifests string
 }
 
-// resolveAndValidate reads the ConfigMaps named in the CR spec from the CR's namespace,
-// splits each into manifests, defaults+validates them, and returns the deterministic
-// rollout and mgmt manifest strings. On a validation failure it returns an error naming
-// the offending source ConfigMap.
+// resolveAndValidate reads the ConfigMaps the CR spec names, defaults and validates their
+// manifests, and returns the deterministic rollout and management manifest strings. A validation
+// failure is a validationError naming the offending ConfigMap.
 //
-// rolloutReader reads the rollout ConfigMaps and mgmtReader the management ConfigMaps. The rollout
-// ConfigMaps feed the rollout hash, so the caller passes an uncached reader for them: a lagging
-// informer could otherwise pair a new spec with stale contents and commit a rollout of that mix.
-// The management ConfigMaps only feed the payload identity, where a stale read costs at most an
-// extra in-place refresh, so they can come from the cache.
+// rolloutReader reads the rollout ConfigMaps and must be uncached (see "Committed-status reads" in
+// the package doc). mgmtReader reads the management ConfigMaps, which feed only the payload
+// identity, where a stale read costs at most an extra in-place refresh, so it can be the cache.
 func resolveAndValidate(ctx context.Context, rolloutReader, mgmtReader client.Reader, cr *hyperv1.IgnitionPayload) (ResolvedConfig, error) {
 	rolloutCMs, err := getConfigMaps(ctx, rolloutReader, cr.Namespace, cr.Spec.RolloutConfigMaps)
 	if err != nil {

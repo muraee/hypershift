@@ -39,11 +39,9 @@ const (
 	defaultTokenTTL = 12 * time.Hour
 )
 
-// reissueRetainedTokens keeps the userData Secret of every retained generation (oldest retained
-// through current) fresh, so a future CAPI instance created from any MachineSet still referencing one
-// of them boots with a valid token. A status without a floor keeps only current fresh. It starts with
-// current, which new machines use, and attempts every generation even when one fails (for example a
-// Secret of that name controlled by another owner), returning the failures together. currentReady
+// reissueRetainedTokens keeps the token of every retained generation fresh, so a machine created
+// from any MachineSet still referencing one of them boots with a valid token. It starts with
+// current, which new machines use, and tries every generation even when one fails. currentReady
 // reports whether the current generation's Secret was ensured.
 func (r *Reconciler) reissueRetainedTokens(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef) (currentReady bool, err error) {
 	current := cr.Status.Current.RolloutGeneration
@@ -144,8 +142,8 @@ func userDataSecretName(payloadName string, rolloutGeneration int64) string {
 	return payloadName + "-" + strconv.FormatInt(rolloutGeneration, 10)
 }
 
-// userDataSecretGeneration is the inverse of userDataSecretName: it parses the rollout generation from
-// a <payloadName>-<generation> Secret name.
+// userDataSecretGeneration is the inverse of userDataSecretName: it parses the rollout generation
+// from a <payloadName>-<generation> Secret name.
 func userDataSecretGeneration(payloadName, secretName string) (int64, bool) {
 	suffix, ok := strings.CutPrefix(secretName, payloadName+"-")
 	if !ok {
