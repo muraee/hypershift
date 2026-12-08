@@ -7,6 +7,7 @@ import (
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
+	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -18,9 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
-// configDataKey is the ConfigMap data key holding an ignition config payload. It matches the
-// NodePool controller's TokenSecretConfigKey and the generator's configDataKey.
-const configDataKey = "config"
+// configDataKey is the ConfigMap data key the projected config is written under.
+const configDataKey = payloadstore.ConfigDataKey
 
 // projection is everything one consumer pass declares for a CR: the reference lists for the spec and
 // the CR-owned ConfigMaps to write. Every rollout input lives in a CR-owned ConfigMap the consumer

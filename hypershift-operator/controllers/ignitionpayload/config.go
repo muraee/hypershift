@@ -12,6 +12,7 @@ import (
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	"github.com/openshift/hypershift/support/api"
 	"github.com/openshift/hypershift/support/backwardcompat"
+	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	configv1 "github.com/openshift/api/config/v1"
 	configv1alpha1 "github.com/openshift/api/config/v1alpha1"
@@ -28,9 +29,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// configDataKey is the ConfigMap data key under which an ignition config-map
-// payload is stored. Matches the NodePool controller's TokenSecretConfigKey.
-const configDataKey = "config"
+// configDataKey is the ConfigMap data key the referenced config is read from.
+const configDataKey = payloadstore.ConfigDataKey
 
 // ResolvedConfig is the validated, deterministic output of reading a CR's ConfigMaps.
 type ResolvedConfig struct {
