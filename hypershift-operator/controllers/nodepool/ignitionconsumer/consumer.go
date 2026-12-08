@@ -181,8 +181,8 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	return p.currentUserDataSecretName(ctx, cr)
 }
 
-// consumerPass is what one consumer Reconcile works on.
-type consumerPass struct {
+// consumerReconcile is what one consumer Reconcile works on.
+type consumerReconcile struct {
 	c            client.Client
 	store        payloadstore.PayloadStore
 	hcpNamespace string
@@ -198,7 +198,7 @@ type consumerPass struct {
 
 // newConsumerPass reads the HostedControlPlane and derives the inputs every write pass shares.
 func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
-	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (*consumerPass, error) {
+	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (*consumerReconcile, error) {
 	hcpNamespace := pkgmanifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name)
 	hcp := controlplaneoperator.HostedControlPlane(hcpNamespace, hc.Name)
 	if err := c.Get(ctx, client.ObjectKeyFromObject(hcp), hcp); err != nil {
@@ -212,7 +212,7 @@ func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.Pa
 	if err != nil {
 		return nil, fmt.Errorf("failed to render core MachineConfigs: %w", err)
 	}
-	return &consumerPass{
+	return &consumerReconcile{
 		c:                 c,
 		store:             store,
 		hcpNamespace:      hcpNamespace,
@@ -226,7 +226,7 @@ func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.Pa
 }
 
 // getIgnitionPayload returns the NodePool's IgnitionPayload, or nil if it does not exist yet.
-func (p *consumerPass) getIgnitionPayload(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
+func (p *consumerReconcile) getIgnitionPayload(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
 	cr := &hyperv1.IgnitionPayload{}
 	if err := p.c.Get(ctx, client.ObjectKey{Namespace: p.hcpNamespace, Name: p.nodePool.GetName()}, cr); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -240,12 +240,12 @@ func (p *consumerPass) getIgnitionPayload(ctx context.Context) (*hyperv1.Ignitio
 // desiredState is everything a write pass writes for one NTO decision.
 type desiredState struct {
 	nto        ntoDecision
-	projection projection
+	projection configMapProjection
 	spec       hyperv1.IgnitionPayloadSpec
 }
 
 // buildDesiredState builds the state a write pass would write with the given NTO decision.
-func (p *consumerPass) buildDesiredState(nto ntoDecision) desiredState {
+func (p *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
 	proj := buildProjection(p.nodePool.GetName(), p.in.UserConfigs, p.coreConfig, nto.set, p.in.HAProxyRaw)
 	spec := ignitionPayloadSpec(p.nodePool, p.hc, proj.rolloutRefs, proj.mgmtRefs, p.in.OSStream,
 		joinAdditionalRolloutInputs(p.in.AdditionalRolloutInputs, p.globalConfigInput))
@@ -261,7 +261,7 @@ func (p *consumerPass) buildDesiredState(nto ntoDecision) desiredState {
 // live CR was unpaused) fails with a conflict before any rollout ConfigMap is written, instead of
 // writing them to an unpaused CR the generator may render mid-write. Against a current CR that is
 // already paused, it is a no-op.
-func (p *consumerPass) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
+func (p *consumerReconcile) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
 	if err := pauseIgnitionPayloadCR(ctx, p.c, cr); err != nil {
 		return err
 	}
@@ -292,8 +292,8 @@ func pruneSupersededNTOCopies(ctx context.Context, c client.Client, hcpNamespace
 	}
 }
 
-// writeChanges classifies what a write pass would change.
-type writeChanges struct {
+// pendingChangeKinds classifies what a write pass would change.
+type pendingChangeKinds struct {
 	// rollout: an input that feeds the rollout hash would change (a rollout-relevant spec field, or
 	// the content of a rollout or NTO ConfigMap), so writing it rolls the pool.
 	rollout bool
@@ -305,8 +305,8 @@ type writeChanges struct {
 
 // pendingChanges reports what a write pass of desired would change in the CR's spec and metadata
 // and in its rollout and NTO ConfigMaps.
-func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) (writeChanges, error) {
-	var changes writeChanges
+func (p *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) (pendingChangeKinds, error) {
+	var changes pendingChangeKinds
 	want, have := withUnownedSpecFields(cr, desired.spec), cr.Spec
 	if !equality.Semantic.DeepEqual(want.ManagementConfigMaps, have.ManagementConfigMaps) {
 		changes.other = true
@@ -322,7 +322,7 @@ func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionP
 	for _, writes := range []map[string]map[string]string{desired.projection.rolloutWrites, desired.projection.ntoWrites} {
 		state, err := compareConfigMaps(ctx, p.c, p.hcpNamespace, cr, writes)
 		if err != nil {
-			return writeChanges{}, err
+			return pendingChangeKinds{}, err
 		}
 		changes.rollout = changes.rollout || !state.contentMatches
 		changes.other = changes.other || !state.controlled
@@ -334,7 +334,7 @@ func (p *consumerPass) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionP
 // For InPlace pools it first writes the byte-compatible legacy Secret the HCCO reads directly (no
 // HTTP fetch), pairing status.current's payload with the consumer's ReleaseVersion. That pairing is
 // only correct for a payload generated from the latest spec, which the caller has checked.
-func (p *consumerPass) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
+func (p *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
 	if err := reconcileLegacyInPlaceSecret(ctx, p.c, p.store, p.in.MachineSetName,
 		p.nodePool.Spec.Management.UpgradeType, p.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
 		return "", err

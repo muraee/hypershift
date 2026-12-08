@@ -168,7 +168,7 @@ func (c generationTrackingClient) Update(ctx context.Context, obj client.Object,
 // consumerProjection is the spec and projection Reconcile authors for nodePool, hc, and in on a pool
 // with no adoption state yet (first adoption tracks the live NTO output), once the HostedControlPlane
 // carries hc's configuration.
-func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (hyperv1.IgnitionPayloadSpec, projection, ntoDecision) {
+func consumerProjection(g *WithT, nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (hyperv1.IgnitionPayloadSpec, configMapProjection, ntoDecision) {
 	hcp := mirroredHCP(hc)
 	coreConfig, err := renderCoreConfig(hc, in.SSHKey)
 	g.Expect(err).ToNot(HaveOccurred())

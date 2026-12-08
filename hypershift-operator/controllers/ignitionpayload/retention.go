@@ -63,7 +63,7 @@ func setRetentionStatus(cr *hyperv1.IgnitionPayload) {
 // the floor, so a generation released by a floor commit is freed by the next reconcile, which that
 // commit's own watch event drives. The floor is raised even when the sweep fails: raising it does
 // not depend on the sweep, which the next reconcile retries.
-func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, p *reconcilePass) error {
+func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, p *generatorReconcile) error {
 	sweepErr := r.freeUnretainedGenerations(ctx, p.owner, p.cr)
 	floorErr := r.advanceRetentionFloor(ctx, p.cr, p.committedGen)
 	return errors.Join(sweepErr, floorErr)

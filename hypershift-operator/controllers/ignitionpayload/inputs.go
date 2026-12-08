@@ -25,7 +25,7 @@ const trustBundleKey = "ca-bundle.crt"
 type generationInputs struct {
 	identityHash string
 	rolloutHash  string
-	render       genInputs
+	render       renderInputs
 }
 
 // collectGenerationInputs reads the inputs the CR names, validates its config, and computes the hashes. Every
@@ -88,7 +88,7 @@ func (r *Reconciler) collectGenerationInputs(ctx context.Context, cr *hyperv1.Ig
 	return generationInputs{
 		identityHash: payloadIdentityHash(hashes),
 		rolloutHash:  rolloutHash(hashes),
-		render: genInputs{
+		render: renderInputs{
 			releaseImage:   cr.Spec.ReleaseImage,
 			customConfig:   joinManifests(resolved),
 			pullSecretHash: supportutil.HashSimple(pullSecret),

@@ -22,7 +22,7 @@ var errSpecChangedAtCommit = errors.New("the spec was paused or changed before t
 // may mix old and new ones. The optimistic lock turns any such write into a conflict, so the re-read
 // always sees it. An aborted commit is not an error: the consumer's writes are spec changes, which
 // trigger the reconcile that acts on the current inputs.
-func (r *Reconciler) commitIfSpecUnchanged(ctx context.Context, p *reconcilePass, mutate func(cr *hyperv1.IgnitionPayload)) error {
+func (r *Reconciler) commitIfSpecUnchanged(ctx context.Context, p *generatorReconcile, mutate func(cr *hyperv1.IgnitionPayload)) error {
 	err := r.commitStatus(ctx, p.cr, p.committedGen, func() error {
 		if p.cr.Spec.Reconciliation == hyperv1.IgnitionPayloadReconciliationRolloutsPaused || p.cr.Generation != p.observedGen {
 			return errSpecChangedAtCommit

@@ -40,7 +40,7 @@ func retryableFailure(reason string, err error) *generationError {
 // consumer that gates its writes on observedGeneration write the spec that fixes the failure (for
 // example one that drops a reference to a deleted ConfigMap, or corrects a config the render
 // rejects). status.current is left untouched and stays servable.
-func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *reconcilePass, failure *generationError) error {
+func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *generatorReconcile, failure *generationError) error {
 	patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, p.cr, &p.cr.Status.Conditions, metav1.Condition{
 		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
 		Status:             metav1.ConditionFalse,

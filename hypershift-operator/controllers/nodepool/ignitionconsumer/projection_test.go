@@ -38,7 +38,7 @@ var (
 )
 
 // testProjection builds the projection for np-1 with the live NTO output tracked.
-func testProjection(userConfigs []corev1.ConfigMap) projection {
+func testProjection(userConfigs []corev1.ConfigMap) configMapProjection {
 	return buildProjection("np-1", userConfigs, "core-data", liveNTOCopies("np-1", testNTOConfigs), "haproxy-raw")
 }
 
@@ -144,18 +144,18 @@ func TestWriteConfigMaps(t *testing.T) {
 	}
 	state, err = compareConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(state).To(Equal(configMapState{contentMatches: true, controlled: true}))
+	g.Expect(state).To(Equal(configMapComparison{contentMatches: true, controlled: true}))
 
 	// A content change is detected.
 	changed := testProjection([]corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{Name: "user-mc", Namespace: "clusters"}, Data: map[string]string{configDataKey: "user-data-v2"}}})
 	state, err = compareConfigMaps(ctx, c, hcpNS, owner, changed.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(state).To(Equal(configMapState{contentMatches: false, controlled: true}))
+	g.Expect(state).To(Equal(configMapComparison{contentMatches: false, controlled: true}))
 
 	// A lost controller reference is an ownership-only change: the content still matches.
 	userCopy.OwnerReferences = nil
 	g.Expect(c.Update(ctx, userCopy)).To(Succeed())
 	state, err = compareConfigMaps(ctx, c, hcpNS, owner, p.rolloutWrites)
 	g.Expect(err).ToNot(HaveOccurred())
-	g.Expect(state).To(Equal(configMapState{contentMatches: true, controlled: false}))
+	g.Expect(state).To(Equal(configMapComparison{contentMatches: true, controlled: false}))
 }

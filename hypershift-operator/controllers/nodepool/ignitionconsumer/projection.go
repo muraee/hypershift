@@ -22,11 +22,11 @@ import (
 // configDataKey is the ConfigMap data key the projected config is written under.
 const configDataKey = payloadstore.ConfigDataKey
 
-// projection is everything one consumer pass declares for a CR: the reference lists for the spec and
+// configMapProjection is everything one consumer pass declares for a CR: the reference lists for the spec and
 // the CR-owned ConfigMaps to write. Every rollout input lives in a CR-owned ConfigMap the consumer
 // writes (user copies, the rendered core MachineConfigs, NTO copies), so only the consumer's own
 // writes change the rollout hash. The consumer never parses a ConfigMap's contents.
-type projection struct {
+type configMapProjection struct {
 	rolloutRefs []hyperv1.ConfigMapReference
 	mgmtRefs    []hyperv1.ConfigMapReference
 	// rolloutWrites are the rollout ConfigMaps to write, by name: the user copies and the core
@@ -42,8 +42,8 @@ type projection struct {
 
 // buildProjection computes the projection deterministically from the inputs, without touching the
 // cluster, so the full CR spec can be authored in the same pass that writes the ConfigMaps.
-func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig string, nto ntoCopySet, haproxyRaw string) projection {
-	p := projection{
+func buildProjection(crName string, userConfigs []corev1.ConfigMap, coreConfig string, nto ntoCopySet, haproxyRaw string) configMapProjection {
+	p := configMapProjection{
 		rolloutWrites: map[string]map[string]string{},
 		ntoWrites:     map[string]map[string]string{},
 		mgmtWrites:    map[string]map[string]string{},
@@ -90,8 +90,8 @@ func writeConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, 
 	return nil
 }
 
-// configMapState is how the ConfigMaps in a set of writes compare with the desired ones.
-type configMapState struct {
+// configMapComparison is how the ConfigMaps in a set of writes compare with the desired ones.
+type configMapComparison struct {
 	// contentMatches: every ConfigMap exists and carries exactly the desired data.
 	contentMatches bool
 	// controlled: every existing ConfigMap is controlled by the owner.
@@ -101,8 +101,8 @@ type configMapState struct {
 // compareConfigMaps compares every ConfigMap in writes with the desired data and owner. Together the
 // two results are the comparison CreateOrUpdate makes, so a pass whose inputs did not change performs
 // no writes; they are reported separately because only a content change rolls the pool.
-func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (configMapState, error) {
-	state := configMapState{contentMatches: true, controlled: true}
+func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string, owner *hyperv1.IgnitionPayload, writes map[string]map[string]string) (configMapComparison, error) {
+	state := configMapComparison{contentMatches: true, controlled: true}
 	for name, data := range writes {
 		cm := &corev1.ConfigMap{}
 		if err := c.Get(ctx, client.ObjectKey{Namespace: hcpNamespace, Name: name}, cm); err != nil {
@@ -110,7 +110,7 @@ func compareConfigMaps(ctx context.Context, c client.Client, hcpNamespace string
 				state.contentMatches = false
 				continue
 			}
-			return configMapState{}, fmt.Errorf("failed to get ConfigMap %s/%s: %w", hcpNamespace, name, err)
+			return configMapComparison{}, fmt.Errorf("failed to get ConfigMap %s/%s: %w", hcpNamespace, name, err)
 		}
 		if !equality.Semantic.DeepEqual(cm.Data, data) {
 			state.contentMatches = false
