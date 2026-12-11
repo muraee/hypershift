@@ -16,10 +16,16 @@
 //
 // Committed-status reads. Reconcile reads the CR uncached, and every status commit re-reads it
 // uncached (commitStatus), so no decision (the next rolloutGeneration, which generations to free) is
-// made on an informer that has not yet seen this controller's last commit. The rollout ConfigMaps
-// and the HostedControlPlane are read uncached too: watch streams for different kinds are not
-// ordered, so a cached read could pair a new spec with stale contents and commit a rollout of that
-// mix, followed by a second rollout once the cache catches up.
+// made on an informer that has not yet seen this controller's last commit. Watch streams for
+// different kinds are not ordered, so two more inputs are read uncached:
+//
+//   - the rollout ConfigMaps, which feed the rollout hash: a cached read could pair the CR's new
+//     spec with stale contents and commit a rollout of that mix, followed by a second rollout once
+//     the cache catches up.
+//   - the HostedControlPlane, whose configuration hash gates the render on the CPO's
+//     machine-config-server ConfigMap: a consumer publishes a global-config rollout signal only
+//     once the HostedControlPlane carries that configuration, so an uncached read gates the render
+//     on a configuration at least as new as the signal.
 //
 // Guarded commits. A status mutation applies only against the status.current generation the
 // reconcile decided on (committedGen). If another writer, such as an overlapping leader, has moved
@@ -37,9 +43,10 @@
 //
 // Pause. While spec.reconciliation is RolloutsPaused the consumer is mid-write, so the inputs may be
 // a partial set. Inputs whose rollout hash differs from status.current's are neither rolled out,
-// recorded as a baseline, nor rendered into the current generation. A commit whose re-read finds
-// the CR paused, or at a newer spec generation than the one hashed, aborts; the consumer's writes
-// are spec changes, which trigger the reconcile that acts on the complete inputs.
+// recorded as a baseline, nor rendered into the current generation. A rollout or rebaseline commit
+// whose re-read finds the CR paused, or at a different spec generation than the one hashed, aborts;
+// the consumer's writes are spec changes, which trigger the reconcile that acts on the complete
+// inputs.
 //
 // Observed generation. Every PayloadGenerated result, success or failure, records the spec
 // generation it was computed for, so a consumer that waits for observedGeneration ==
