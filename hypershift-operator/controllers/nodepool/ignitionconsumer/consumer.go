@@ -116,33 +116,33 @@ type Inputs struct {
 // HostedControlPlane carries the HostedCluster's configuration; the caller requeues.
 func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
 	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (string, error) {
-	p, err := newConsumerPass(ctx, c, store, nodePool, hc, in)
+	rec, err := newConsumerReconcile(ctx, c, store, nodePool, hc, in)
 	if err != nil {
 		return "", err
 	}
-	cr, err := p.getIgnitionPayload(ctx)
+	cr, err := rec.getIgnitionPayload(ctx)
 	if err != nil {
 		return "", err
 	}
-	nto, err := decideNTOCopies(ctx, c, p.hcpNamespace, cr, p.hcp, nodePool.GetName(), in.TuningInputHash, in.NTOConfigs)
+	nto, err := decideNTOCopies(ctx, c, rec.hcpNamespace, cr, rec.hcp, nodePool.GetName(), in.TuningInputHash, in.NTOConfigs)
 	if err != nil {
 		return "", err
 	}
-	desired := p.buildDesiredState(nto)
+	desired := rec.buildDesiredState(nto)
 
 	// A new CR is created paused, because its ConfigMaps need it as their owner; its first write pass
 	// writes them and unpauses it.
 	created := cr == nil
 	if created {
-		if cr, err = createIgnitionPayloadCR(ctx, c, p.hcpNamespace, nodePool, desired.spec, nto.annotations); err != nil {
+		if cr, err = createIgnitionPayloadCR(ctx, c, rec.hcpNamespace, nodePool, desired.spec, nto.annotations); err != nil {
 			return "", err
 		}
 	}
-	if err := writeConfigMaps(ctx, c, p.hcpNamespace, cr, desired.projection.mgmtWrites, false); err != nil {
+	if err := writeConfigMaps(ctx, c, rec.hcpNamespace, cr, desired.projection.mgmtWrites, false); err != nil {
 		return "", err
 	}
 	if created {
-		return "", p.writeInputsUnderPause(ctx, cr, desired)
+		return "", rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	// The generator does not report a paused spec as processed, so an interrupted write pass is
@@ -150,7 +150,7 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	if !isPaused(cr) && !generatorObservedSpec(cr) {
 		return "", nil
 	}
-	changes, err := p.pendingChanges(ctx, cr, desired)
+	changes, err := rec.pendingChanges(ctx, cr, desired)
 	if err != nil {
 		return "", err
 	}
@@ -158,16 +158,16 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		// The pool rolls for another reason anyway: take NTO's current output with it, rather than
 		// leaving a deferred control-plane-only re-render for a later rollout. A change that does not
 		// roll the pool (a metadata repair, a management ConfigMap reference) keeps the deferral.
-		desired = p.buildDesiredState(takeLiveNTOOutput(nodePool.GetName(), in.NTOConfigs))
+		desired = rec.buildDesiredState(takeLiveNTOOutput(nodePool.GetName(), in.NTOConfigs))
 	}
 	if isPaused(cr) || changes.rollout || changes.other {
-		return "", p.writeInputsUnderPause(ctx, cr, desired)
+		return "", rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
 		return "", nil
 	}
-	return p.currentUserDataSecretName(ctx, cr)
+	return rec.currentUserDataSecretName(ctx, cr)
 }
 
 // consumerReconcile is what one consumer Reconcile works on.
@@ -185,8 +185,8 @@ type consumerReconcile struct {
 	globalConfigInput string
 }
 
-// newConsumerPass reads the HostedControlPlane and derives the inputs every write pass shares.
-func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
+// newConsumerReconcile reads the HostedControlPlane and derives the inputs every write pass shares.
+func newConsumerReconcile(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
 	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (*consumerReconcile, error) {
 	hcpNamespace := pkgmanifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name)
 	hcp := controlplaneoperator.HostedControlPlane(hcpNamespace, hc.Name)
@@ -215,13 +215,13 @@ func newConsumerPass(ctx context.Context, c client.Client, store payloadstore.Pa
 }
 
 // getIgnitionPayload returns the NodePool's IgnitionPayload, or nil if it does not exist yet.
-func (p *consumerReconcile) getIgnitionPayload(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
+func (rec *consumerReconcile) getIgnitionPayload(ctx context.Context) (*hyperv1.IgnitionPayload, error) {
 	cr := &hyperv1.IgnitionPayload{}
-	if err := p.c.Get(ctx, client.ObjectKey{Namespace: p.hcpNamespace, Name: p.nodePool.GetName()}, cr); err != nil {
+	if err := rec.c.Get(ctx, client.ObjectKey{Namespace: rec.hcpNamespace, Name: rec.nodePool.GetName()}, cr); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to get IgnitionPayload %s/%s: %w", p.hcpNamespace, p.nodePool.GetName(), err)
+		return nil, fmt.Errorf("failed to get IgnitionPayload %s/%s: %w", rec.hcpNamespace, rec.nodePool.GetName(), err)
 	}
 	return cr, nil
 }
@@ -234,10 +234,10 @@ type desiredState struct {
 }
 
 // buildDesiredState builds the state a write pass would write with the given NTO decision.
-func (p *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
-	proj := buildProjection(p.nodePool.GetName(), p.in.UserConfigs, p.coreConfig, nto.set, p.in.HAProxyRaw)
-	spec := ignitionPayloadSpec(p.nodePool, p.hc, proj.rolloutRefs, proj.mgmtRefs, p.in.OSStream,
-		joinAdditionalRolloutInputs(p.in.AdditionalRolloutInputs, p.globalConfigInput))
+func (rec *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
+	proj := buildProjection(rec.nodePool.GetName(), rec.in.UserConfigs, rec.coreConfig, nto.set, rec.in.HAProxyRaw)
+	spec := ignitionPayloadSpec(rec.nodePool, rec.hc, proj.rolloutRefs, proj.mgmtRefs, rec.in.OSStream,
+		joinAdditionalRolloutInputs(rec.in.AdditionalRolloutInputs, rec.globalConfigInput))
 	return desiredState{nto: nto, projection: proj, spec: spec}
 }
 
@@ -247,35 +247,31 @@ func (p *consumerReconcile) buildDesiredState(nto ntoDecision) desiredState {
 // a stale cached CR (still showing an earlier pass's pause after the live CR was unpaused) fails
 // with a conflict before any rollout ConfigMap is written. Against a current, already paused CR it
 // is a no-op.
-func (p *consumerReconcile) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
-	if err := pauseIgnitionPayloadCR(ctx, p.c, cr); err != nil {
+func (rec *consumerReconcile) writeInputsUnderPause(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) error {
+	if err := pauseIgnitionPayloadCR(ctx, rec.c, cr); err != nil {
 		return err
 	}
-	if err := writeConfigMaps(ctx, p.c, p.hcpNamespace, cr, desired.projection.rolloutWrites, false); err != nil {
+	if err := writeConfigMaps(ctx, rec.c, rec.hcpNamespace, cr, desired.projection.rolloutWrites, false); err != nil {
 		return err
 	}
-	if err := writeConfigMaps(ctx, p.c, p.hcpNamespace, cr, desired.projection.ntoWrites, true); err != nil {
+	if err := writeConfigMaps(ctx, rec.c, rec.hcpNamespace, cr, desired.projection.ntoWrites, true); err != nil {
 		return err
 	}
-	if err := completeIgnitionPayloadCR(ctx, p.c, cr, p.nodePool, desired.spec, desired.nto.annotations); err != nil {
+	if err := completeIgnitionPayloadCR(ctx, rec.c, cr, rec.nodePool, desired.spec, desired.nto.annotations); err != nil {
 		return err
 	}
 	// Only now, with the spec no longer referencing them, can superseded NTO copies go. cr is the
 	// completing Update's response, so the keep-set is the spec just written — never a cached CR
 	// that lags it, which could name a copy the live spec no longer references and miss one it does.
-	pruneSupersededNTOCopies(ctx, p.c, p.hcpNamespace, cr)
-	return nil
-}
-
-// pruneSupersededNTOCopies deletes the NTO copies the CR no longer references, best effort: a
-// failure is logged, not returned, so cleanup never holds back handing a ready payload to the
-// machines. It runs only at the end of a write pass, against the spec that pass wrote; a copy a
-// failed or interrupted prune leaves behind is pruned by the next write pass, and the copies are
-// CR-owned, so even one that can never be deleted is collected with the CR.
-func pruneSupersededNTOCopies(ctx context.Context, c client.Client, hcpNamespace string, cr *hyperv1.IgnitionPayload) {
-	if err := pruneNTOCopies(ctx, c, hcpNamespace, cr); err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "failed to prune superseded NTO copies; retrying on the next pass", "ignitionPayload", client.ObjectKeyFromObject(cr))
+	//
+	// Pruning is best effort: a failure is logged, not returned, so cleanup never holds back handing
+	// a ready payload to the machines. A copy a failed or interrupted prune leaves behind is pruned
+	// by the next write pass, and the copies are CR-owned, so even one that can never be deleted is
+	// collected with the CR.
+	if err := pruneNTOCopies(ctx, rec.c, rec.hcpNamespace, cr); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "failed to prune superseded NTO copies; retrying on the next write pass", "ignitionPayload", client.ObjectKeyFromObject(cr))
 	}
+	return nil
 }
 
 // pendingChangeKinds classifies what a write pass would change.
@@ -291,7 +287,7 @@ type pendingChangeKinds struct {
 
 // pendingChanges reports what a write pass of desired would change in the CR's spec and metadata
 // and in its rollout and NTO ConfigMaps.
-func (p *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) (pendingChangeKinds, error) {
+func (rec *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.IgnitionPayload, desired desiredState) (pendingChangeKinds, error) {
 	var changes pendingChangeKinds
 	want, have := withUnownedSpecFields(cr, desired.spec), cr.Spec
 	if !equality.Semantic.DeepEqual(want.ManagementConfigMaps, have.ManagementConfigMaps) {
@@ -302,11 +298,11 @@ func (p *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.Igni
 	if !equality.Semantic.DeepEqual(want, have) {
 		changes.rollout = true
 	}
-	if setIgnitionPayloadMetadata(cr.DeepCopy(), p.nodePool, desired.nto.annotations) {
+	if setIgnitionPayloadMetadata(cr.DeepCopy(), rec.nodePool, desired.nto.annotations) {
 		changes.other = true
 	}
 	for _, writes := range []map[string]map[string]string{desired.projection.rolloutWrites, desired.projection.ntoWrites} {
-		state, err := compareConfigMaps(ctx, p.c, p.hcpNamespace, cr, writes)
+		state, err := compareConfigMaps(ctx, rec.c, rec.hcpNamespace, cr, writes)
 		if err != nil {
 			return pendingChangeKinds{}, err
 		}
@@ -320,9 +316,9 @@ func (p *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.Igni
 // machines at. For InPlace pools it first writes the legacy Secret the HCCO reads directly, pairing
 // status.current's payload with the consumer's ReleaseVersion. That pairing is only correct for a
 // payload generated from the latest spec, which the caller has checked.
-func (p *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
-	if err := reconcileLegacyInPlaceSecret(ctx, p.c, p.store, p.in.MachineSetName,
-		p.nodePool.Spec.Management.UpgradeType, p.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
+func (rec *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
+	if err := reconcileLegacyInPlaceSecret(ctx, rec.c, rec.store, rec.in.MachineSetName,
+		rec.nodePool.Spec.Management.UpgradeType, rec.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
 		return "", err
 	}
 	return cr.Status.Current.UserDataSecret.Name, nil
