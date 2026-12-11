@@ -23,31 +23,35 @@ func setPayloadGenerated(cr *hyperv1.IgnitionPayload, observedGen int64) {
 type generationError struct {
 	reason string
 	err    error
-	// retry returns the error so the reconcile requeues. An invalid config does not retry: only a
-	// spec change, which triggers its own reconcile, can fix it.
-	retry bool
 }
 
 func (e *generationError) Error() string { return e.err.Error() }
 func (e *generationError) Unwrap() error { return e.err }
 
-func retryableFailure(reason string, err error) *generationError {
-	return &generationError{reason: reason, err: err, retry: true}
+func generationFailure(reason string, err error) *generationError {
+	return &generationError{reason: reason, err: err}
+}
+
+// invalidConfigFailure is a validation failure of the referenced config. Unlike every other
+// generation failure it is not retried: only a spec change, which triggers its own reconcile, can
+// fix it.
+func invalidConfigFailure(err error) *generationError {
+	return generationFailure(hyperv1.IgnitionPayloadInvalidConfigReason, err)
 }
 
 // recordGenerationFailure records PayloadGenerated=False for the processed spec generation (see
 // "Observed generation" in the package doc) and returns the error to retry, if any. status.current
 // is left untouched and stays servable.
-func (r *Reconciler) recordGenerationFailure(ctx context.Context, p *generatorReconcile, failure *generationError) error {
-	patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, p.cr, &p.cr.Status.Conditions, metav1.Condition{
+func (r *Reconciler) recordGenerationFailure(ctx context.Context, rec *generatorReconcile, failure *generationError) error {
+	patchErr := statuspatching.PatchStatusCondition(ctx, r.Client, rec.cr, &rec.cr.Status.Conditions, metav1.Condition{
 		Type:               hyperv1.IgnitionPayloadPayloadGeneratedCondition,
 		Status:             metav1.ConditionFalse,
 		Reason:             failure.reason,
 		Message:            truncatedConditionMessage(failure),
-		ObservedGeneration: p.observedGen,
+		ObservedGeneration: rec.observedGen,
 	})
 	switch {
-	case !failure.retry:
+	case failure.reason == hyperv1.IgnitionPayloadInvalidConfigReason:
 		return patchErr
 	case patchErr != nil:
 		return errors.Join(failure.err, patchErr)

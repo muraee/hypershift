@@ -41,12 +41,13 @@ const (
 
 // reissueRetainedTokens keeps the token of every retained generation fresh, so a machine created
 // from any MachineSet still referencing one of them boots with a valid token. It starts with
-// current, which new machines use, and tries every generation even when one fails. currentReady
-// reports whether the current generation's Secret was ensured.
-func (r *Reconciler) reissueRetainedTokens(ctx context.Context, cr *hyperv1.IgnitionPayload, owner payloadstore.OwnerRef) (currentReady bool, err error) {
+// current, which new machines use, and tries every generation even when one fails. It records in
+// rec.currentUserDataReady whether the current generation's Secret was ensured.
+func (r *Reconciler) reissueRetainedTokens(ctx context.Context, rec *generatorReconcile) error {
+	cr := rec.cr
 	current := cr.Status.Current.RolloutGeneration
 	if current == 0 {
-		return false, nil
+		return nil
 	}
 	oldest := cr.Status.OldestRetainedRolloutGeneration
 	if oldest == 0 {
@@ -54,13 +55,13 @@ func (r *Reconciler) reissueRetainedTokens(ctx context.Context, cr *hyperv1.Igni
 	}
 	var errs []error
 	for g := current; g >= oldest; g-- {
-		if _, err := r.ensureUserDataSecret(ctx, cr, owner, g); err != nil {
+		if _, err := r.ensureUserDataSecret(ctx, cr, rec.owner, g); err != nil {
 			errs = append(errs, fmt.Errorf("failed to re-issue the token for generation %d: %w", g, err))
 		} else if g == current {
-			currentReady = true
+			rec.currentUserDataReady = true
 		}
 	}
-	return currentReady, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 // ensureUserDataSecret creates-or-updates the CR-owned pointer-ignition userData Secret named

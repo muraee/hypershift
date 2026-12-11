@@ -9,7 +9,6 @@ import (
 	payloadstore "github.com/openshift/hypershift/support/ignitionpayload"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,9 +61,9 @@ func setRetentionStatus(cr *hyperv1.IgnitionPayload) {
 // freed by the next reconcile, which the commit's own watch event drives (see "Prepare, then
 // commit" in the package doc). The floor is raised even when freeing fails, which the next
 // reconcile retries.
-func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, p *generatorReconcile) error {
-	sweepErr := r.freeUnretainedGenerations(ctx, p.owner, p.cr)
-	floorErr := r.advanceRetentionFloor(ctx, p.cr, p.committedGen)
+func (r *Reconciler) reclaimUnretainedGenerations(ctx context.Context, rec *generatorReconcile) error {
+	sweepErr := r.freeUnretainedGenerations(ctx, rec.owner, rec.cr)
+	floorErr := r.advanceRetentionFloor(ctx, rec.cr, rec.committedGen)
 	return errors.Join(sweepErr, floorErr)
 }
 
@@ -75,15 +74,7 @@ func (r *Reconciler) advanceRetentionFloor(ctx context.Context, cr *hyperv1.Igni
 	if committedGen == 0 {
 		return nil
 	}
-	desired := cr.DeepCopy()
-	setRetentionStatus(desired)
-	if equality.Semantic.DeepEqual(desired.Status, cr.Status) {
-		return nil
-	}
-	return r.commitStatus(ctx, cr, committedGen, func() error {
-		setRetentionStatus(cr)
-		return nil
-	})
+	return r.commitIfChanged(ctx, cr, committedGen, setRetentionStatus)
 }
 
 // belowRetentionFloor reports whether committed status no longer retains generation g. A generation
@@ -101,18 +92,7 @@ func (r *Reconciler) freeUnretainedGenerations(ctx context.Context, owner payloa
 	if err := r.deleteUnretainedUserDataSecrets(ctx, cr); err != nil {
 		return err
 	}
-	gens, err := r.Store.ListByOwner(ctx, owner)
-	if err != nil {
-		return err
-	}
-	for _, g := range gens {
-		if belowRetentionFloor(cr, g) {
-			if err := r.Store.Delete(ctx, owner, g); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return r.deleteStoreEntries(ctx, owner, func(g int64) bool { return belowRetentionFloor(cr, g) })
 }
 
 // deleteUnretainedUserDataSecrets deletes the userData Secrets this CR controls whose generation is
@@ -141,13 +121,16 @@ func (r *Reconciler) deleteUnretainedUserDataSecrets(ctx context.Context, cr *hy
 	return nil
 }
 
-// freeAllGenerations deletes every store entry owned by owner.
-func (r *Reconciler) freeAllGenerations(ctx context.Context, owner payloadstore.OwnerRef) error {
+// deleteStoreEntries deletes every store entry of owner whose generation matches.
+func (r *Reconciler) deleteStoreEntries(ctx context.Context, owner payloadstore.OwnerRef, match func(rolloutGeneration int64) bool) error {
 	gens, err := r.Store.ListByOwner(ctx, owner)
 	if err != nil {
 		return err
 	}
 	for _, g := range gens {
+		if !match(g) {
+			continue
+		}
 		if err := r.Store.Delete(ctx, owner, g); err != nil {
 			return err
 		}

@@ -34,27 +34,27 @@ type generationInputs struct {
 func (r *Reconciler) collectGenerationInputs(ctx context.Context, cr *hyperv1.IgnitionPayload) (generationInputs, *generationError) {
 	pullSecret, err := r.readSecretKey(ctx, cr.Namespace, cr.Spec.PullSecret.Name, corev1.DockerConfigJsonKey)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 	trustBundle, err := readConfigMapKey(ctx, r.Client, cr.Namespace, cr.Spec.AdditionalTrustBundle.Name, trustBundleKey)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	resolved, err := resolveAndValidate(ctx, r.APIReader, r.Client, cr)
 	if err != nil {
 		var ve *validationError
 		if errors.As(err, &ve) {
-			return generationInputs{}, &generationError{reason: hyperv1.IgnitionPayloadInvalidConfigReason, err: err}
+			return generationInputs{}, invalidConfigFailure(err)
 		}
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	// The hashes key on the release's OCP version, not its pullspec, matching the NodePool
 	// ConfigGenerator.Hash.
 	releaseImage, err := r.ReleaseProvider.Lookup(ctx, cr.Spec.ReleaseImage, pullSecret)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err))
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to resolve release image %q: %w", cr.Spec.ReleaseImage, err))
 	}
 
 	// The cluster-configuration and cloud-config hashes come from the HostedControlPlane in this
@@ -62,15 +62,15 @@ func (r *Reconciler) collectGenerationInputs(ctx context.Context, cr *hyperv1.Ig
 	// render's freshness gate passes.
 	hcp, err := r.getHostedControlPlane(ctx)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 	hcConfigHash, err := backwardcompat.GetBackwardCompatibleConfigHash(hcp.Spec.Configuration)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to hash hosted cluster configuration: %w", err))
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, fmt.Errorf("failed to hash hosted cluster configuration: %w", err))
 	}
 	cloudConfigHash, err := r.cloudConfigHash(ctx, hcp)
 	if err != nil {
-		return generationInputs{}, retryableFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
+		return generationInputs{}, generationFailure(hyperv1.IgnitionPayloadInputsUnavailableReason, err)
 	}
 
 	hashes := hashInputs{
