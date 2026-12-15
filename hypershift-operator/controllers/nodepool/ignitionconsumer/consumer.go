@@ -75,12 +75,12 @@ func joinAdditionalRolloutInputs(additional, globalConfig string) string {
 	return additional + "," + globalConfig
 }
 
-// Inputs carries the resolved inputs the Phase-5 live reconcile supplies to the consumer: the
-// gathered config ConfigMaps, the release-derived values, and the endpoint-identity rollout input.
-// Release-image resolution, HAProxy generation, the
-// endpoint derivation (endpointConfigString), and reading the HostedCluster's SSH key Secret are the
-// live-reconcile wiring deferred to Phase 5; here they are inputs so the orchestration is
-// unit-testable. Node-facing userData authoring and token minting are the generator's job.
+// Inputs carries the resolved inputs the NodePool reconcile's consumer wiring supplies: the gathered
+// config ConfigMaps, the release-derived values, and the endpoint-identity rollout input. Release-image
+// resolution, HAProxy generation, the endpoint derivation (endpointConfigString), and reading the
+// HostedCluster's SSH key Secret happen in the wiring (reconcileIgnitionPayloadConsumerForNodePool);
+// here they are inputs so the orchestration is unit-testable. Node-facing userData authoring and token
+// minting are the generator's job.
 type Inputs struct {
 	ReleaseVersion string
 	OSStream       string
@@ -100,6 +100,10 @@ type Inputs struct {
 	TuningInputHash string
 	HAProxyRaw      string
 	MachineSetName  string
+	// ExistingUserDataSecretName is the pool's live CAPI Bootstrap.DataSecretName ("" for a
+	// never-provisioned pool). Adoption keys off this live name so an already-provisioned pool keeps
+	// its exact userdata name across gate enablement (no roll).
+	ExistingUserDataSecretName string
 }
 
 // Reconcile drives one NodePool's IgnitionPayload under the consumer contract (see the package
@@ -108,25 +112,27 @@ type Inputs struct {
 //  1. Write the management-only ConfigMaps, without a gate.
 //  2. Wait for the write gate, unless the CR is paused.
 //  3. If anything differs from what exists, run a write pass.
-//  4. Otherwise status.current was generated from these inputs: return its userData Secret name for
-//     the caller to point the machines at. For InPlace pools, also write the legacy compat Secret.
+//  4. Otherwise status.current was generated from these inputs: resolve the no-roll adoption
+//     decision for it (which userdata Secret the machines point at, and the InPlace config version
+//     to stamp). For InPlace pools, also write the legacy compat Secret.
 //
-// It returns "" while there is nothing new to point the machines at, and the caller keeps them on
-// the userData they already use. It returns ErrHostedControlPlaneConfigurationPending until the
-// HostedControlPlane carries the HostedCluster's configuration; the caller requeues.
+// It returns the zero AdoptionDecision while there is nothing new to point the machines at, and the
+// caller keeps them on the userData they already use. It returns
+// ErrHostedControlPlaneConfigurationPending until the HostedControlPlane carries the HostedCluster's
+// configuration; the caller requeues.
 func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadStore,
-	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (string, error) {
+	nodePool *hyperv1.NodePool, hc *hyperv1.HostedCluster, in Inputs) (AdoptionDecision, error) {
 	rec, err := newConsumerReconcile(ctx, c, store, nodePool, hc, in)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	cr, err := rec.getIgnitionPayload(ctx)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	nto, err := decideNTOCopies(ctx, c, rec.hcpNamespace, cr, rec.hcp, nodePool.GetName(), in.TuningInputHash, in.NTOConfigs)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	desired := rec.buildDesiredState(nto)
 
@@ -135,24 +141,24 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 	created := cr == nil
 	if created {
 		if cr, err = createIgnitionPayloadCR(ctx, c, rec.hcpNamespace, nodePool, desired.spec, nto.annotations); err != nil {
-			return "", err
+			return AdoptionDecision{}, err
 		}
 	}
 	if err := writeConfigMaps(ctx, c, rec.hcpNamespace, cr, desired.projection.mgmtWrites, false); err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	if created {
-		return "", rec.writeInputsUnderPause(ctx, cr, desired)
+		return AdoptionDecision{}, rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	// The generator does not report a paused spec as processed, so an interrupted write pass is
 	// finished without waiting for it.
 	if !isPaused(cr) && !generatorObservedSpec(cr) {
-		return "", nil
+		return AdoptionDecision{}, nil
 	}
 	changes, err := rec.pendingChanges(ctx, cr, desired)
 	if err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
 	if changes.rollout && desired.nto.deferred {
 		// The pool rolls for another reason anyway: take NTO's current output with it, rather than
@@ -161,13 +167,13 @@ func Reconcile(ctx context.Context, c client.Client, store payloadstore.PayloadS
 		desired = rec.buildDesiredState(takeLiveNTOOutput(nodePool.GetName(), in.NTOConfigs))
 	}
 	if isPaused(cr) || changes.rollout || changes.other {
-		return "", rec.writeInputsUnderPause(ctx, cr, desired)
+		return AdoptionDecision{}, rec.writeInputsUnderPause(ctx, cr, desired)
 	}
 
 	if !payloadGeneratedForSpec(cr) || cr.Status.Current.UserDataSecret.Name == "" {
-		return "", nil
+		return AdoptionDecision{}, nil
 	}
-	return rec.currentUserDataSecretName(ctx, cr)
+	return rec.currentAdoptionDecision(ctx, cr)
 }
 
 // consumerReconcile is what one consumer Reconcile works on.
@@ -312,16 +318,24 @@ func (rec *consumerReconcile) pendingChanges(ctx context.Context, cr *hyperv1.Ig
 	return changes, nil
 }
 
-// currentUserDataSecretName returns status.current's userData Secret name for the caller to point
-// machines at. For InPlace pools it first writes the legacy Secret the HCCO reads directly, pairing
-// status.current's payload with the consumer's ReleaseVersion. That pairing is only correct for a
-// payload generated from the latest spec, which the caller has checked.
-func (rec *consumerReconcile) currentUserDataSecretName(ctx context.Context, cr *hyperv1.IgnitionPayload) (string, error) {
+// currentAdoptionDecision resolves the no-roll adoption decision for status.current (see adoption.go)
+// and, while the decision keeps the pool's live userdata name, copies the generator's content under it
+// so scale-up Machines boot new-model userdata without rolling the pool. For InPlace pools it also
+// writes the legacy Secret the HCCO reads directly, pairing status.current's payload with the
+// consumer's ReleaseVersion. That pairing is only correct for a payload generated from the latest
+// spec, which the caller has checked.
+func (rec *consumerReconcile) currentAdoptionDecision(ctx context.Context, cr *hyperv1.IgnitionPayload) (AdoptionDecision, error) {
+	decision := resolveAdoption(rec.nodePool, cr.Status.Current, rec.in.ExistingUserDataSecretName)
+	if decision.copyContent {
+		if err := copyUserDataSecret(ctx, rec.c, rec.hcpNamespace, cr.Status.Current.UserDataSecret.Name, decision.UserDataSecretName, cr); err != nil {
+			return AdoptionDecision{}, err
+		}
+	}
 	if err := reconcileLegacyInPlaceSecret(ctx, rec.c, rec.store, rec.in.MachineSetName,
 		rec.nodePool.Spec.Management.UpgradeType, rec.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
-		return "", err
+		return AdoptionDecision{}, err
 	}
-	return cr.Status.Current.UserDataSecret.Name, nil
+	return decision, nil
 }
 
 // generatorObservedSpec reports whether the generator has processed the CR's latest spec, whether or
