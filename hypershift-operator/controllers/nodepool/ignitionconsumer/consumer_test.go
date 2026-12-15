@@ -283,9 +283,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(c.writes).ToNot(ContainElement("IgnitionPayload"), "a converged pass does not write the CR")
 		g.Expect(c.writes).ToNot(ContainElement("ConfigMap"), "a converged pass does not write ConfigMaps")
 
@@ -328,9 +328,9 @@ func TestReconcile(t *testing.T) {
 
 		// A release change plus a user-config change in the same pass.
 		in.UserConfigs = userConfigs("u-v2")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "machines are not re-pointed until the generator processes the new spec")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "machines are not re-pointed until the generator processes the new spec")
 
 		g.Expect(c.writes).ToNot(BeEmpty())
 		g.Expect(c.writes[0]).To(Equal("IgnitionPayload"), "the pause is written before any ConfigMap: %v", c.writes)
@@ -357,9 +357,9 @@ func TestReconcile(t *testing.T) {
 		c := &writeRecorder{Client: seeded}
 
 		in.UserConfigs = userConfigs("u-v2")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty())
+		g.Expect(decision.UserDataSecretName).To(BeEmpty())
 		g.Expect(c.writes).To(BeEmpty())
 		g.Expect(configMapData(ctx, g, c, hcpNS, userConfigCopyName("np-1", "user-mc"))[configDataKey]).To(Equal("u"))
 		err = c.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: "token-np-1-cfg1"}, &corev1.Secret{})
@@ -379,10 +379,10 @@ func TestReconcile(t *testing.T) {
 		returned := []string{}
 		reconcile := func(in Inputs) {
 			t.Helper()
-			name, err := Reconcile(ctx, c, store, nodePool, hc, in)
+			decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 			g.Expect(err).ToNot(HaveOccurred())
-			if name != "" {
-				returned = append(returned, name)
+			if decision.UserDataSecretName != "" {
+				returned = append(returned, decision.UserDataSecretName)
 			}
 		}
 		// commit simulates the generator committing generation gen for the CR's latest spec.
@@ -432,9 +432,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 2})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(c.writes).To(BeEmpty())
 	})
 
@@ -447,9 +447,9 @@ func TestReconcile(t *testing.T) {
 		c := &writeRecorder{Client: seeded}
 
 		in.UserConfigs = userConfigs("u-fixed")
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "no re-point at a payload not generated for the latest spec")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "no re-point at a payload not generated for the latest spec")
 		g.Expect(configMapData(ctx, g, c, hcpNS, userConfigCopyName("np-1", "user-mc"))[configDataKey]).To(Equal("u-fixed"))
 		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Spec.Reconciliation).To(Equal(hyperv1.IgnitionPayloadReconciliationActive))
 	})
@@ -462,9 +462,9 @@ func TestReconcile(t *testing.T) {
 		seeded, store := seedConsumerCR(ctx, g, hc, nodePool, in, seedOpts{observedGeneration: 1, paused: true})
 		c := &writeRecorder{Client: seeded}
 
-		userDataName, err := Reconcile(ctx, c, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, c, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty())
+		g.Expect(decision.UserDataSecretName).To(BeEmpty())
 		g.Expect(getConsumerCR(ctx, g, c, hcpNS).Spec.Reconciliation).To(Equal(hyperv1.IgnitionPayloadReconciliationActive))
 		g.Expect(c.writes).To(Equal([]string{"IgnitionPayload", "IgnitionPayload"}), "the ConfigMaps already landed; only the pause fence and the unpause are written")
 	})
@@ -513,9 +513,9 @@ func TestReconcile(t *testing.T) {
 		base := generationTrackingClient{fake.NewClientBuilder().WithScheme(api.Scheme).WithStatusSubresource(&hyperv1.IgnitionPayload{}).WithObjects(mirroredHCP(hc)).Build()}
 		c := &writeRecorder{Client: base}
 
-		userDataName, err := Reconcile(ctx, c, payloadstore.NewMemStore(), nodePool, hc, baseInputs())
+		decision, err := Reconcile(ctx, c, payloadstore.NewMemStore(), nodePool, hc, baseInputs())
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(BeEmpty(), "no userData Secret until the generator publishes status.current")
+		g.Expect(decision.UserDataSecretName).To(BeEmpty(), "no userData Secret until the generator publishes status.current")
 		// Create (paused), the management ConfigMaps, the write pass's pause fence (a no-op here), the
 		// rollout ConfigMaps, then the unpause.
 		g.Expect(c.writes[0]).To(Equal("IgnitionPayload"))
@@ -768,9 +768,9 @@ func TestReconcile(t *testing.T) {
 		g.Expect(writeConfigMaps(ctx, seeded, hcpNS, cr, leftover.writes, true)).To(Succeed())
 
 		// A steady-state pass hands back the ready payload and leaves cleanup to a write pass.
-		userDataName, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
+		decision, err := Reconcile(ctx, seeded, store, nodePool, hc, in)
 		g.Expect(err).ToNot(HaveOccurred())
-		g.Expect(userDataName).To(Equal("np-1-1"))
+		g.Expect(decision.UserDataSecretName).To(Equal("np-1-1"))
 		g.Expect(seeded.Get(ctx, client.ObjectKey{Namespace: hcpNS, Name: leftover.refs[0].Name}, &corev1.ConfigMap{})).To(Succeed())
 
 		in.UserConfigs = userConfigs("u-v2")
