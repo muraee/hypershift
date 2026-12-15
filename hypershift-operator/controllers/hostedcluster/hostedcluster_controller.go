@@ -49,6 +49,7 @@ import (
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplaneoperator"
 	controlplanepkioperatormanifests "github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplanepkioperator"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/ignitionserver"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/sharedingress"
 	kvinfra "github.com/openshift/hypershift/kubevirtexternalinfra"
 	cpconst "github.com/openshift/hypershift/pkg/controlplane"
 	pkgmanifests "github.com/openshift/hypershift/pkg/manifests"
@@ -80,6 +81,7 @@ import (
 	"github.com/openshift/hypershift/support/tracing"
 	"github.com/openshift/hypershift/support/upsert"
 	hyperutil "github.com/openshift/hypershift/support/util"
+	"github.com/openshift/hypershift/support/util/registryoverride"
 	supportvalidations "github.com/openshift/hypershift/support/validations"
 
 	configv1 "github.com/openshift/api/config/v1"
@@ -310,6 +312,15 @@ func (r *HostedClusterReconciler) SetupWithManager(mgr ctrl.Manager, createOrUpd
 			cpcConditionChangedPredicate(),
 			reconcilerpolicy.PredicatesForHostedClusterAnnotationScoping(mgr.GetClient()),
 		)),
+	)
+
+	// Map shared router changes to affected HostedClusters.
+	bldr.Watches(
+		&corev1.Service{},
+		handler.EnqueueRequestsFromMapFunc(enqueueHostedClustersForSharedIngressRouter(mgr.GetClient())),
+		builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return client.ObjectKeyFromObject(obj) == client.ObjectKeyFromObject(sharedingress.RouterPublicService())
+		})),
 	)
 
 	// Set based on SCC capability
@@ -1609,7 +1620,7 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 		// image rather than the payload; its metadata is then read with the base
 		// pull secret.
 		var cpoImagePullSecret []byte
-		controlPlaneOperatorImage, cpoImagePullSecret, err = imageregistry.ResolveControlPlaneOperatorImage(ctx, hcluster, releaseProvider, r.HypershiftOperatorImage, basePullSecretBytes, pullSecretBytes)
+		controlPlaneOperatorImage, cpoImagePullSecret, err = mirroredControlPlaneOperatorImage(ctx, hcluster, releaseProvider, r.HypershiftOperatorImage, basePullSecretBytes, pullSecretBytes)
 		if err != nil {
 			return fmt.Errorf("failed to get controlPlaneOperatorImage: %w", err)
 		}
@@ -1708,6 +1719,10 @@ func (r *HostedClusterReconciler) reconcile(ctx context.Context, req ctrl.Reques
 
 	report.execute("GlobalConfigSync", nonCritical, func() error {
 		return r.reconcileGlobalConfigSync(ctx, hcluster, createOrUpdate, controlPlaneNamespace.Name)
+	})
+
+	report.execute("SharedIngressWorkerEndpoint", nonCritical, func() error {
+		return r.reconcileSharedIngressWorkerEndpoint(ctx, hcluster)
 	})
 
 	_, cpoSupportsKASCustomKubeconfig := controlPlaneOperatorImageLabels[controlPlaneOperatorSupportsKASCustomKubeconfigLabel]
@@ -3641,12 +3656,46 @@ func (r *HostedClusterReconciler) reconcileCAPIProvider(cpContext controlplaneco
 		}
 	}
 
+	// Run the provider's cloud token minter as a native sidecar when the management cluster supports it, so the token
+	// file exists before the provider manager starts. Only this by-value copy of the context is changed: the
+	// control-plane-operator, CAPI manager and karpenter-operator components keep their current behavior.
+	cpContext.NativeSidecarContainersEnabled = r.ManagementClusterCapabilities.Has(capabilities.CapabilityNativeSidecarContainers)
+
 	capi := capiproviderv2.NewComponent(capiProviderDeploymentSpec, p.CAPIProviderPolicyRules(), hcluster.Spec.Platform.Type)
 	if err := capi.Reconcile(cpContext); err != nil {
 		return fmt.Errorf("failed to reconcile capi provider component: %w", err)
 	}
 
 	return nil
+}
+
+// mirroredControlPlaneOperatorImage applies the release provider's registry overrides
+// to CPO images from the annotation and override table, which are returned verbatim
+// by ResolveControlPlaneOperatorImageWithSource.
+//
+// Payload images are skipped because RegistryMirrorProviderDecorator already rewrote
+// them; Replace is not idempotent, so a second pass double-rewrites when a destination
+// matches its own source (e.g. "quay.io=quay.io/cache"). The operator's own image is
+// skipped because it is the running process, not a HostedCluster-requested image.
+//
+// Annotations that already name a mirror are also left alone — setting them was the
+// pre-existing workaround, and those HostedClusters must keep resolving the same image
+// after upgrade.
+func mirroredControlPlaneOperatorImage(ctx context.Context, hcluster *hyperv1.HostedCluster, releaseProvider releaseinfo.ProviderWithRegistryOverrides, hypershiftOperatorImage string, pullSecret, controlPlaneReleasePullSecret []byte) (string, []byte, error) {
+	image, source, imagePullSecret, err := imageregistry.ResolveControlPlaneOperatorImageWithSource(ctx, hcluster, releaseProvider, hypershiftOperatorImage, pullSecret, controlPlaneReleasePullSecret)
+	if err != nil {
+		return "", nil, err
+	}
+	switch source {
+	case imageregistry.CPOImageSourceAnnotation, imageregistry.CPOImageSourceOverrideTable:
+		registryOverrides := releaseProvider.GetRegistryOverrides()
+		if registryoverride.HasMirroredPrefix(image, registryOverrides) {
+			return image, imagePullSecret, nil
+		}
+		return registryoverride.Replace(image, registryOverrides), imagePullSecret, nil
+	default:
+		return image, imagePullSecret, nil
+	}
 }
 
 // reconcileControlPlaneOperator orchestrates reconciliation of the control plane

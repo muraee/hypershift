@@ -1645,7 +1645,7 @@ graph LR
         C --> D["Integration Service — Snapshot eligible, auto-release ReleasePlan"]
         D --> E["Release — admitted and configured by the ReleasePlanAdmission"]
         E --> F["Tekton pipeline — hypershift-nightly-release-tag"]
-        F --> G["oc tag into imagestream hypershift/hypershift-operator-main-nightly on app.ci"]
+        F --> G["Create annotated tag in hypershift/hypershift-operator-main-nightly on app.ci"]
     end
 
 ```
@@ -1721,8 +1721,9 @@ The Release runs
 3. `apply-mapping`
    — merges the mapping into the Snapshot components, failing the release if
    nothing matches.
-4. `tag-image` — computes a tag per component and runs `oc tag` against the CI
-   cluster. Defined inline in the pipeline above, not in the catalog.
+4. `tag-image` — creates an ImageStreamTag for each mapped component on app.ci.
+   Its `release.openshift.io/konflux-snapshot` annotation records the Snapshot
+   name the release controller uses to request publication after acceptance.
 
 `tag-image` authenticates to app.ci with a kubeconfig from the
 `hypershift-ci-cluster-credentials` secret, mounted at `/credentials/kubeconfig`.
@@ -1959,7 +1960,7 @@ The RPA also references:
   `EnterpriseContractPolicy` named for this
   release. The tagging pipeline itself does not evaluate it: it runs
   `verify-access-to-resources`, `collect-data`, `apply-mapping` and
-  `tag-image`, with no EC verification step before `oc tag`. Treat this as a
+  `tag-image`, with no EC verification step before tag creation. Treat this as a
   policy reference, and confirm where it is evaluated before relying on it as a
   pre-publication gate.
 - `serviceAccountName: release-service-account` — needs RBAC to GET
@@ -2019,8 +2020,8 @@ Work down the chain:
     - `tag-image` failing with `mapped snapshot contains 0 components` is its
       own defensive guard on the same condition, reached only if
       `apply-mapping` let an empty result through.
-    - `tag-image` failing at `oc tag` is usually an expired CI kubeconfig or
-      missing RBAC on app.ci.
+    - If app.ci rejects the ImageStreamTag creation, check the CI kubeconfig
+      and the ServiceAccount's permission to create ImageStreamTags.
 5. **Cadence** — `minCreationIntervalSeconds: 14400` and
    `maxUnreadyReleases: 1` both legitimately suppress new releases. A nightly
    stuck in verification blocks the next one. Tags that arrived during the
@@ -4093,7 +4094,8 @@ you should adjust to your own environment.
 4. A valid pull secret file for the `quay.io/openshift-release-dev` repository.
 5. AWS credentials with permissions to create infrastructure for the cluster. You will need:
      - An IAM role ARN with the required permissions
-     - STS credentials (session token) that can be generated using `aws sts get-session-token`
+     - STS credentials (session token) that can be generated using `aws sts get-session-token`, or
+       exported from an existing AWS CLI session (see Set Up AWS Credentials)
 6. A Route53 public zone for cluster DNS records. To create a public zone:
         ```shell linenums="1"
         BASE_DOMAIN=www.example.com
@@ -4187,6 +4189,11 @@ AWS_CREDS="$HOME/.aws/credentials"
 hypershift create iam cli-role --aws-creds $AWS_CREDS --name my-hypershift-cli-role
 ```
 
+!!! note
+
+    The `--aws-creds` flag is optional. If omitted, the CLI uses the AWS SDK default credential chain
+    (environment variables, `AWS_PROFILE`, SSO, etc.), i.e. the same identity as your AWS CLI.
+
 The command will output the role ARN. Save this value for use in subsequent commands:
 
 ```shell
@@ -4210,6 +4217,35 @@ Generate temporary STS credentials:
 ```shell
 aws sts get-session-token --output json > sts-creds.json
 ```
+
+### If Your AWS CLI Already Uses STS Credentials
+
+`aws sts get-session-token` only works with long-term IAM user access keys. If your AWS CLI already
+authenticates with temporary (session) credentials — e.g. via SSO or an assumed role — the command fails
+with `Cannot call GetSessionToken with session credentials`. In that case, export the credentials your
+AWS CLI is currently using to a JSON file instead (requires AWS CLI v2.9+ and `jq`):
+
+```shell
+aws configure export-credentials --format process | jq '{Credentials: .}' > sts-creds.json
+# Add --profile <name> to export the credentials of a specific profile
+```
+
+The `--sts-creds` flag expects a JSON file in the following format:
+
+```json
+{
+  "Credentials": {
+    "AccessKeyId": "ASIA...",
+    "SecretAccessKey": "...",
+    "SessionToken": "...",
+    "Expiration": "..."
+  }
+}
+```
+
+!!! note
+
+    These credentials expire with your AWS CLI session, so re-export them whenever your session is refreshed.
 
 ### Create the Cluster
 
@@ -4238,7 +4274,10 @@ hypershift create cluster aws \
 
     The `--role-arn` flag specifies the ARN of an IAM role with permissions to create cluster infrastructure.
     The `--sts-creds` flag points to a JSON file containing temporary STS credentials generated by
-    `aws sts get-session-token`. These credentials are used to assume the role specified by `--role-arn`.
+    `aws sts get-session-token` or exported with
+    `aws configure export-credentials` (see
+    If Your AWS CLI Already Uses STS Credentials).
+    These credentials are used to assume the role specified by `--role-arn`.
 
 !!! important
 
@@ -4347,7 +4386,9 @@ hypershift destroy cluster aws \
 
     The same `--role-arn` and `--sts-creds` flags used during cluster creation should be provided
     when destroying the cluster. If your STS credentials have expired, generate new ones using
-    `aws sts get-session-token --output json > /tmp/sts-creds.json`.
+    `aws sts get-session-token --output json > /tmp/sts-creds.json`, or re-export them with
+    `aws configure export-credentials` if your AWS CLI already uses STS credentials (see
+    If Your AWS CLI Already Uses STS Credentials).
 
 
 ---
@@ -15772,7 +15813,8 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 |--------|----------|---------|
 | `cpo-container-sync.yaml` | `cpo-container-sync-reusable.yaml` | Validate CPO container image references are in sync |
 | `dependabot-commit-fix.yaml` | `dependabot-commit-fix-reusable.yaml` | Rewrite dependabot commit messages to pass gitlint |
-| `dependabot-pr-title.yaml` | `dependabot-pr-title-reusable.yaml` | Prefix official Dependabot PR titles with `NO-JIRA:` while preserving conventional commit messages |
+| `dependabot-pr-title.yaml` | `dependabot-pr-title-reusable.yaml` | Prefix official Dependabot PR titles with `NO-JIRA:`; runs from `workflow_run` after the trigger workflow |
+| `dependabot-pr-title-trigger.yaml` | — | Unprivileged `pull_request` signal consumed by `dependabot-pr-title.yaml` |
 | `gocacheprog-test.yaml` | `gocacheprog-test-reusable.yaml` | Tests for the `contrib/ci/gocacheprog` build cache tool (path-filtered) |
 | `test-commit-layout.yaml` | `test-commit-layout-reusable.yaml` | Tests for the `skills/restructure-commits` layout tool and ownership generator (path-filtered) |
 | `validate-cpo-overrides.yaml` | — | Validate CPO override images contain the PRs claimed in the PR description |
@@ -15780,7 +15822,7 @@ Pull request callers resolve their reusable workflows from `main`, while post-me
 !!! note
     The `sync-community-fork.yaml` workflow runs on push to `main` only (not on PRs) and does not use the reusable pattern. See Sync Community Fork for details.
 
-The Dependabot title workflow runs on PR creation, reopening, title edits, and new commits targeting `main` or `release-4.22`. It checks the PR author's login and numeric ID, reads the current title, and adds `NO-JIRA: ` only when absent. It updates PR metadata without checking out code or rewriting commits. Run its handler tests with `python3 -m unittest discover -s hack/ci -p 'test_dependabot_pr_title.py'` after installing PyYAML.
+The Dependabot title workflow is a two-stage chain so it never needs `pull_request_target`, which GitHub blocks by default in public repositories. `dependabot-pr-title-trigger.yaml` runs on PR creation, reopening, and new commits targeting `main` or `release-4.22` with no permissions, and its job only runs for the official Dependabot bot. GitHub runs `pull_request` workflows from the pull request's merge commit, so a pull request can introduce this trigger even when its base branch lacks it; ordinary Dependabot pull requests branch from their base branch, so the `release-4.22` entry stays inert until the trigger workflow is backported to `release-4.22` and those PRs remain unprefixed until it lands there. Likewise, a Dependabot pull request opened before the trigger existed on its base branch is covered on its next push. When that run completes successfully, `dependabot-pr-title.yaml` starts from the default branch with `workflow_run`, finds the open pull request on that head branch that is authored by the Dependabot bot, and adds `NO-JIRA: ` only when absent. The title is metadata only, so the handler does not care whether the branch has advanced since the trigger run; other open pull requests on the same branch are ignored. It updates PR metadata without checking out code or rewriting commits. Because the trigger ignores title edits, a manually removed prefix returns on the next eligible push, meaning one whose `pull_request` run is allowed to execute; a push from `dependabot-commit-fix` uses `GITHUB_TOKEN`, so its run needs workflow approval before it can restore the prefix. Run its handler tests with `python3 -m unittest discover -s hack/ci -p 'test_dependabot_pr_title.py'` after installing PyYAML.
 
 ## ➕ Adding a New Workflow
 
@@ -15790,6 +15832,9 @@ To add a new GHA workflow:
 2. **Create the caller workflow** (e.g., `my-check.yaml`) that uses the reusable workflow pinned at `@main`.
 3. Add **branch filters** for `main` and each release branch where the workflow is intended to run. Do not assume every workflow should target every release branch.
 4. Use `arc-runner-set` as the runner.
+
+!!! warning "Do not use `pull_request_target`"
+    GitHub blocks `pull_request_target` by default in public repositories, so runs of such a workflow end in `startup_failure` without starting a job. If a workflow needs a write token and PR metadata, add an unprivileged `pull_request` trigger workflow and a `workflow_run` consumer, as `dependabot-pr-title-trigger.yaml` and `dependabot-pr-title.yaml` do.
 
 ### Post-merge runs
 
@@ -17251,7 +17296,7 @@ Explain why existing facilities are insufficient, consider alternatives and
 cross-platform effects, and reference the agreement in the PR.
 
 If no established pattern fits a new test area, consult
-`#wg-hypershift-e2e-v2` before establishing a convention and update this guide
+`#forum-ocp-hypershift` before establishing a convention and update this guide
 after agreement.
 
 
@@ -56553,6 +56598,23 @@ after the infrastructure is ready.</p>
 </tr>
 <tr>
 <td>
+<code>sharedIngressWorkerAPIEndpoint,omitempty,omitzero</code></br>
+<em>
+<a href="#hypershift.openshift.io/v1beta1.APIEndpoint">
+APIEndpoint
+</a>
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>sharedIngressWorkerAPIEndpoint is the observed address workers use to reach
+the API through shared ingress. It is absent when unavailable or not applicable.
+It is set by the HyperShift operator from the shared ingress router Service.
+When set, host must not be empty and port must be between 1 and 65535.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>oauthCallbackURLTemplate</code></br>
 <em>
 string
@@ -58140,6 +58202,27 @@ Example:
 }
 ]
 }</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>interruptionQueueName</code></br>
+<em>
+string
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>interruptionQueueName is the name of the SQS queue from which Karpenter reads
+EC2 interruption events to drain and replace affected nodes ahead of time.
+When omitted, interruption handling is disabled.
+It must be an SQS queue name, not a URL or ARN: at most 80 characters in total,
+consisting of alphanumeric characters, &lsquo;-&rsquo; or &lsquo;_&rsquo;, with an optional &lsquo;.fifo&rsquo; suffix.
+The queue must be in the same AWS account as the roleARN role and in the region
+set in spec.platform.aws.region, and be used only by this cluster&rsquo;s Karpenter,
+which deletes every message it receives.
+The roleARN role needs sqs:GetQueueUrl, sqs:ReceiveMessage and sqs:DeleteMessage
+on the queue, plus kms:Decrypt on its key if the queue uses SSE-KMS.</p>
 </td>
 </tr>
 </tbody>

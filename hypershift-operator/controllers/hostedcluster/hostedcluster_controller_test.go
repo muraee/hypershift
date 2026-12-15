@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,14 +24,20 @@ import (
 	"github.com/openshift/hypershift/api/util/ipnet"
 	"github.com/openshift/hypershift/cmd/util"
 	hostedcontrolplanecontroller "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane"
+	cpomanifests "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/manifests"
 	capimanagerv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/capi_manager"
 	capiproviderv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/capi_provider"
 	cpov2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/controlplaneoperator"
 	karpenteroperatorv2 "github.com/openshift/hypershift/control-plane-operator/controllers/hostedcontrolplane/v2/karpenteroperator"
 	"github.com/openshift/hypershift/control-plane-operator/hostedclusterconfigoperator/controllers/resources/manifests"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/internal/platform"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/internal/platform/aws"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/internal/platform/gcp"
 	hcmetrics "github.com/openshift/hypershift/hypershift-operator/controllers/hostedcluster/metrics"
+	homanifests "github.com/openshift/hypershift/hypershift-operator/controllers/manifests"
 	"github.com/openshift/hypershift/hypershift-operator/controllers/manifests/controlplaneoperator"
+	"github.com/openshift/hypershift/hypershift-operator/controllers/sharedingress"
+	controlplaneoperatoroverrides "github.com/openshift/hypershift/hypershift-operator/controlplaneoperator-overrides"
 	kvinfra "github.com/openshift/hypershift/kubevirtexternalinfra"
 	hcpmanifests "github.com/openshift/hypershift/pkg/manifests"
 	etcdrecoverymanifests "github.com/openshift/hypershift/pkg/manifests/etcdrecovery"
@@ -6410,7 +6417,7 @@ func TestReconcileComponents(t *testing.T) {
 	// (OCPBUGS-143987).
 
 	version := semver.MustParse("4.16.0")
-	awsPlatform := aws.New("test-image", "capi-provider-image", &version)
+	awsPlatform := aws.New("capi-provider-image", &version)
 
 	capiDeploymentSpec, err := awsPlatform.CAPIProviderDeploymentSpec(hcluster, hcp)
 	if err != nil {
@@ -6487,6 +6494,259 @@ func TestReconcileComponents(t *testing.T) {
 	if err := cpContext.ApplyProvider.ValidateUpdateEvents(1); err != nil {
 		t.Fatalf("update loop detected: %v", err)
 	}
+}
+
+func TestHostedClusterReconciler_ReconcileCAPIProvider(t *testing.T) {
+	t.Parallel()
+
+	version := semver.MustParse("4.18.0")
+
+	testCases := []struct {
+		name           string
+		platformType   hyperv1.PlatformType
+		nativeSidecars bool
+	}{
+		{
+			name:           "When the platform is AWS and the management cluster supports native sidecars, it should run the capi-provider cloud token minter as a native sidecar",
+			platformType:   hyperv1.AWSPlatform,
+			nativeSidecars: true,
+		},
+		{
+			name:           "When the platform is AWS and the management cluster does not support native sidecars, it should run the capi-provider cloud token minter as a regular sidecar",
+			platformType:   hyperv1.AWSPlatform,
+			nativeSidecars: false,
+		},
+		{
+			name:           "When the platform is GCP and the management cluster supports native sidecars, it should run the capi-provider cloud token minter as a native sidecar",
+			platformType:   hyperv1.GCPPlatform,
+			nativeSidecars: true,
+		},
+		{
+			name:           "When the platform is GCP and the management cluster does not support native sidecars, it should run the capi-provider cloud token minter as a regular sidecar",
+			platformType:   hyperv1.GCPPlatform,
+			nativeSidecars: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			hcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+				Spec:       hyperv1.HostedClusterSpec{Platform: hyperv1.PlatformSpec{Type: tc.platformType}},
+			}
+			var p platform.Platform
+			switch tc.platformType {
+			case hyperv1.AWSPlatform:
+				hcluster.Spec.Platform.AWS = &hyperv1.AWSPlatformSpec{Region: "us-east-1"}
+				p = aws.New("quay.io/openshift/origin-aws-cluster-api-controllers:4.18.0", &version)
+			case hyperv1.GCPPlatform:
+				hcluster.Spec.Platform.GCP = &hyperv1.GCPPlatformSpec{Project: "example-project", Region: "us-central1"}
+				p = gcp.New("quay.io/openshift/origin-hypershift:4.18.0", "quay.io/openshift/origin-gcp-cluster-api-controllers:4.18.0", &version)
+			}
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: hcluster.Name, Namespace: hcpmanifests.HostedControlPlaneNamespace(hcluster.Namespace, hcluster.Name)},
+				Spec:       hyperv1.HostedControlPlaneSpec{Platform: hcluster.Spec.Platform},
+			}
+
+			r := &HostedClusterReconciler{
+				ManagementClusterCapabilities: nativeSidecarsOnlyCapabilityChecker(tc.nativeSidecars),
+			}
+			cpContext := controlplanecomponent.ControlPlaneContext{
+				Context:              t.Context(),
+				Client:               fake.NewClientBuilder().WithScheme(api.Scheme).Build(),
+				ApplyProvider:        upsert.NewApplyProvider(false),
+				HCP:                  hcp,
+				ReleaseImageProvider: testutil.FakeImageProvider(),
+				OmitOwnerReference:   true,
+			}
+
+			g.Expect(r.reconcileCAPIProvider(cpContext, hcluster, hcp, p)).To(Succeed())
+			g.Expect(cpContext.NativeSidecarContainersEnabled).To(BeFalse(), "the caller's context must not be changed, so other components keep their behavior")
+
+			deployment := &appsv1.Deployment{}
+			g.Expect(cpContext.Client.Get(t.Context(), crclient.ObjectKey{Namespace: hcp.Namespace, Name: capiproviderv2.ComponentName}, deployment)).To(Succeed())
+			expectCloudTokenMinter(t, deployment.Spec.Template.Spec, tc.nativeSidecars)
+		})
+	}
+}
+
+func TestHostedClusterReconciler_ReconcileOperatorDeployments(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		nativeSidecars bool
+	}{
+		{
+			name:           "When the management cluster supports native sidecars, it should run only the capi-provider cloud token minter as a native sidecar",
+			nativeSidecars: true,
+		},
+		{
+			name:           "When the management cluster does not support native sidecars, it should run every operator cloud token minter as a regular sidecar",
+			nativeSidecars: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+
+			mockCtrl := gomock.NewController(t)
+			releaseProvider := releaseinfo.NewMockProviderWithOpenShiftImageRegistryOverrides(mockCtrl)
+			releaseProvider.EXPECT().GetRegistryOverrides().Return(nil).AnyTimes()
+			releaseProvider.EXPECT().GetOpenShiftImageRegistryOverrides().Return(nil).AnyTimes()
+
+			releaseImage := testutils.InitReleaseImageOrDie("4.15.0")
+			releaseVersion := semver.MustParse("4.15.0")
+			// The CAPI manager resolves its compatibility image for payloads below 4.21 through the release provider.
+			releaseProvider.EXPECT().Lookup(gomock.Any(), gomock.Any(), gomock.Any()).Return(releaseImage, nil).AnyTimes()
+
+			autoNode := hyperv1.AutoNode{
+				Provisioner: hyperv1.ProvisionerConfig{
+					Name: hyperv1.ProvisionerKarpenter,
+					Karpenter: hyperv1.KarpenterConfig{
+						Platform: hyperv1.AWSPlatform,
+						AWS:      hyperv1.KarpenterAWSConfig{RoleARN: "arn:aws:iam::123456789012:role/karpenter"},
+					},
+				},
+			}
+			hcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "clusters"},
+				Spec: hyperv1.HostedClusterSpec{
+					PullSecret: corev1.LocalObjectReference{Name: "pull-secret"},
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AWSPlatform,
+						AWS:  &hyperv1.AWSPlatformSpec{Region: "us-east-1"},
+					},
+					AutoNode: autoNode,
+				},
+			}
+			pullSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "pull-secret", Namespace: hcluster.Namespace},
+				Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+			}
+			controlPlaneNamespace := homanifests.HostedControlPlaneNamespaceObject(hcluster.Namespace, hcluster.Name)
+			hcp := &hyperv1.HostedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: hcluster.Name, Namespace: controlPlaneNamespace.Name},
+				Spec: hyperv1.HostedControlPlaneSpec{
+					Platform:     hcluster.Spec.Platform,
+					AutoNode:     autoNode,
+					ReleaseImage: "quay.io/openshift-release-dev/ocp-release:4.15.0-x86_64",
+				},
+				Status: hyperv1.HostedControlPlaneStatus{
+					KubeConfig: &hyperv1.KubeconfigSecretRef{Name: "admin-kubeconfig", Key: "kubeconfig"},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(api.Scheme).
+				WithObjects(controlPlaneNamespace, hcp, cpomanifests.HCCOKubeconfigSecret(controlPlaneNamespace.Name), pullSecret).
+				WithStatusSubresource(hcp).
+				Build()
+
+			r := &HostedClusterReconciler{
+				Client:                        fakeClient,
+				ManagementClusterCapabilities: nativeSidecarsOnlyCapabilityChecker(tc.nativeSidecars),
+				HypershiftOperatorImage:       "quay.io/openshift/origin-hypershift-operator:4.18.0",
+				RegistryProvider:              fakeReleaseProvider{releaseProvider: releaseProvider},
+			}
+			p := aws.New("quay.io/openshift/origin-aws-cluster-api-controllers:4.18.0", &releaseVersion)
+
+			g.Expect(r.reconcileOperatorDeployments(t.Context(), upsert.New(false).CreateOrUpdate,
+				hcluster, hcp, controlPlaneNamespace, p,
+				"quay.io/openshift/origin-hypershift:4.18.0", "quay.io/openshift/origin-hypershift:4.18.0",
+				true, false, time.Hour, releaseImage, releaseVersion, releaseProvider)).To(Succeed())
+
+			getPodSpec := func(name string) corev1.PodSpec {
+				deployment := &appsv1.Deployment{}
+				g.Expect(fakeClient.Get(t.Context(), crclient.ObjectKey{Namespace: controlPlaneNamespace.Name, Name: name}, deployment)).To(Succeed(), "deployment %s should exist", name)
+				return deployment.Spec.Template.Spec
+			}
+
+			expectCloudTokenMinter(t, getPodSpec(capiproviderv2.ComponentName), tc.nativeSidecars)
+			// The control-plane-operator and karpenter-operator minters must stay regular sidecars: they are rendered
+			// from the same caller context, which must not inherit the capi-provider setting.
+			expectCloudTokenMinter(t, getPodSpec(cpov2.ComponentName), false)
+			expectCloudTokenMinter(t, getPodSpec(karpenteroperatorv2.ComponentName), false)
+
+			capiManager := getPodSpec(capimanagerv2.ComponentName)
+			for _, c := range append(slices.Clone(capiManager.InitContainers), capiManager.Containers...) {
+				g.Expect(c.Name).ToNot(HaveSuffix("token-minter"), "the CAPI manager should not get a token minter")
+			}
+		})
+	}
+}
+
+// nativeSidecarsOnlyCapabilityChecker reports only the native sidecar containers capability, and only when supported is true.
+func nativeSidecarsOnlyCapabilityChecker(supported bool) capabilities.CapabiltyChecker {
+	return &capabilities.MockCapabilityChecker{
+		MockHas: func(caps ...capabilities.CapabilityType) bool {
+			for _, c := range caps {
+				if c != capabilities.CapabilityNativeSidecarContainers || !supported {
+					return false
+				}
+			}
+			return true
+		},
+	}
+}
+
+// expectCloudTokenMinter asserts how the cloud token minter is wired into a rendered pod spec. A native minter must be a
+// restartable init container that starts after the availability prober and gates the main containers on the token file;
+// otherwise it must be a regular sidecar container. It also checks that every volume mount resolves to a declared volume
+// and that no container mounts the same path twice.
+func expectCloudTokenMinter(t *testing.T, podSpec corev1.PodSpec, native bool) {
+	t.Helper()
+	g := NewWithT(t)
+	const tokenFile = "/var/run/secrets/openshift/serviceaccount/token"
+
+	volumes := sets.New[string]()
+	for _, v := range podSpec.Volumes {
+		volumes.Insert(v.Name)
+	}
+	for _, c := range append(slices.Clone(podSpec.InitContainers), podSpec.Containers...) {
+		mountPaths := sets.New[string]()
+		for _, m := range c.VolumeMounts {
+			g.Expect(volumes.Has(m.Name)).To(BeTrue(), "container %s mounts undeclared volume %s", c.Name, m.Name)
+			g.Expect(mountPaths.Has(m.MountPath)).To(BeFalse(), "container %s mounts %s more than once", c.Name, m.MountPath)
+			mountPaths.Insert(m.MountPath)
+		}
+	}
+
+	var initNames []string
+	var nativeMinter *corev1.Container
+	for i := range podSpec.InitContainers {
+		initNames = append(initNames, podSpec.InitContainers[i].Name)
+		if podSpec.InitContainers[i].Name == "cloud-token-minter" {
+			nativeMinter = &podSpec.InitContainers[i]
+		}
+	}
+	var regularMinter *corev1.Container
+	for i := range podSpec.Containers {
+		if podSpec.Containers[i].Name == "cloud-token-minter" {
+			regularMinter = &podSpec.Containers[i]
+		}
+	}
+
+	if native {
+		g.Expect(regularMinter).To(BeNil(), "the cloud token minter should not be a regular container")
+		g.Expect(initNames).To(Equal([]string{"availability-prober", "cloud-token-minter"}))
+		g.Expect(nativeMinter.RestartPolicy).To(HaveValue(Equal(corev1.ContainerRestartPolicyAlways)))
+		g.Expect(nativeMinter.StartupProbe).ToNot(BeNil())
+		g.Expect(nativeMinter.StartupProbe.Exec).ToNot(BeNil())
+		g.Expect(nativeMinter.StartupProbe.Exec.Command).To(Equal([]string{"test", "-f", tokenFile}))
+		g.Expect(nativeMinter.Args).To(ContainElement("--token-file=" + tokenFile))
+		g.Expect(nativeMinter.SecurityContext).ToNot(BeNil())
+		g.Expect(nativeMinter.SecurityContext.ReadOnlyRootFilesystem).To(HaveValue(BeTrue()))
+		return
+	}
+	g.Expect(nativeMinter).To(BeNil(), "the cloud token minter should not be an init container")
+	g.Expect(regularMinter).ToNot(BeNil(), "the cloud token minter should be a regular container")
+	g.Expect(regularMinter.RestartPolicy).To(BeNil())
+	g.Expect(regularMinter.StartupProbe).To(BeNil())
+	g.Expect(regularMinter.Args).To(ContainElement("--token-file=" + tokenFile))
 }
 
 func TestEnsureHostedResourcesAreEmpty(t *testing.T) {
@@ -12697,4 +12957,419 @@ func TestEffectiveGMPMonitoring(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stubReleaseImageProvider is a releaseinfo.Provider returning a fixed release payload.
+// It is used as the delegate of a real RegistryMirrorProviderDecorator so tests exercise
+// the registry rewriting the decorator actually performs, which a mocked provider hides.
+type stubReleaseImageProvider struct {
+	releaseImage *releaseinfo.ReleaseImage
+	err          error
+	// lookupPullSecret records the pull secret the payload was read with, so tests can
+	// pin that the control plane release credential is the one used for the lookup.
+	lookupPullSecret []byte
+}
+
+func (p *stubReleaseImageProvider) Lookup(_ context.Context, _ string, pullSecret []byte) (*releaseinfo.ReleaseImage, error) {
+	p.lookupPullSecret = pullSecret
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.releaseImage, nil
+}
+
+// releaseImageWithCPO returns a release payload for version that ships cpoImage as its
+// hypershift component image. InitReleaseImageOrDie omits that tag, and without it
+// GetControlPlaneOperatorImage never reaches the payload branch.
+func releaseImageWithCPO(version, cpoImage string) *releaseinfo.ReleaseImage {
+	releaseImage := testutils.InitReleaseImageOrDie(version)
+	if cpoImage != "" {
+		releaseImage.Spec.Tags = append(releaseImage.Spec.Tags, imagev1.TagReference{
+			Name: "hypershift",
+			From: &corev1.ObjectReference{Name: cpoImage},
+		})
+	}
+	return releaseImage
+}
+
+func TestMirroredControlPlaneOperatorImage(t *testing.T) {
+	// t.Setenv is used below for the CPO override table path, which rules out
+	// t.Parallel for this test and its subtests.
+	t.Setenv(controlplaneoperatoroverrides.CPOOverridesEnvVar, "0")
+
+	const (
+		hypershiftOperatorImage = "quay.io/hypershift/hypershift-operator:latest"
+		// overrideTableVersion is a release version with an Azure entry in the
+		// embedded CPO override table.
+		overrideTableVersion = "4.20.0"
+		cpoSourceRepo        = "quay.io/redhat-user-workloads/crt-redhat-acm-tenant"
+		cpoMirrorRepo        = "arohcpocpdev.azurecr.io/quay-cache/redhat-user-workloads/crt-redhat-acm-tenant"
+		// payloadCPOImage is the hypershift component image as it ships in the release
+		// payload, before the release provider mirrors it.
+		payloadCPOImage = "quay.io/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift"
+	)
+
+	// Two distinct credentials, so a swap between them is caught. The control plane
+	// release credential covers a privately hosted control plane payload; every other
+	// source is looked up with the cluster pull secret.
+	var (
+		basePullSecret    = []byte(`{"auths":{"base":{}}}`)
+		releasePullSecret = []byte(`{"auths":{"release":{}}}`)
+	)
+
+	// Read the image from the override table rather than hardcoding it, so the
+	// test keeps working when the CPO images in overrides.yaml are bumped.
+	cpoOverrideImage := controlplaneoperatoroverrides.CPOImage(string(hyperv1.AzurePlatform), overrideTableVersion)
+	NewWithT(t).Expect(cpoOverrideImage).To(HavePrefix(cpoSourceRepo+"/"),
+		"the Azure CPO override table should have an entry for %s under %s; update overrideTableVersion if that release was dropped",
+		overrideTableVersion, cpoSourceRepo)
+	mirroredCPOImage := cpoMirrorRepo + strings.TrimPrefix(cpoOverrideImage, cpoSourceRepo)
+
+	mirrorOverrides := map[string]string{
+		"quay.io/openshift-release-dev/ocp-v4.0-art-dev": "arohcpocpdev.azurecr.io/openshift-release-dev/ocp-v4.0-art-dev",
+		cpoSourceRepo: cpoMirrorRepo,
+	}
+
+	// overlappingOverrides maps a registry onto a path below itself, the shape a pull
+	// through cache namespace on the same registry takes. A mirrored image still matches
+	// the source prefix, so a second rewrite yields "quay.io/cache/cache/...".
+	// registryoverride.Replace is single-pass, so only images that have not been
+	// rewritten already may be passed through it.
+	overlappingOverrides := map[string]string{"quay.io": "quay.io/cache"}
+	cachedCPOOverrideImage := "quay.io/cache" + strings.TrimPrefix(cpoOverrideImage, "quay.io")
+
+	// identityOverrides pairs a no-op entry for the whole registry with a real mirror
+	// for one repository under it. The no-op entry rewrites nothing, so it must not make
+	// images under that registry look mirrored and bypass the more specific entry.
+	identityOverrides := map[string]string{
+		"quay.io":     "quay.io",
+		cpoSourceRepo: cpoMirrorRepo,
+	}
+
+	// mirroredIntoSourceOverrides sends a different registry into quay.io while still
+	// mirroring the CPO repository out of it. quay.io being a destination says nothing
+	// about whether a quay.io image has been mirrored, so the CPO entry must still win.
+	mirroredIntoSourceOverrides := map[string]string{
+		"registry.redhat.io": "quay.io",
+		cpoSourceRepo:        cpoMirrorRepo,
+	}
+
+	testCases := []struct {
+		name            string
+		annotation      string
+		enableOverrides bool
+		overrides       map[string]string
+		payloadCPOImage string
+		lookupErr       error
+		expectedImage   string
+		expectedSource  imageregistry.CPOImageSource
+		expectErr       bool
+	}{
+		{
+			name:           "When the CPO image is overridden by annotation and a registry override matches, it should return the mirrored image",
+			annotation:     cpoOverrideImage,
+			overrides:      mirrorOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:            "When the CPO image comes from the override table and a registry override matches, it should return the mirrored image",
+			enableOverrides: true,
+			overrides:       mirrorOverrides,
+			expectedImage:   mirroredCPOImage,
+			expectedSource:  imageregistry.CPOImageSourceOverrideTable,
+		},
+		{
+			name:            "When the CPO image comes from the override table and no registry override matches, it should return the image unchanged",
+			enableOverrides: true,
+			overrides:       map[string]string{"registry.redhat.io/redhat": "arohcpocpdev.azurecr.io/redhat"},
+			expectedImage:   cpoOverrideImage,
+			expectedSource:  imageregistry.CPOImageSourceOverrideTable,
+		},
+		{
+			name:           "When the CPO image is already mirrored, it should return the image unchanged",
+			annotation:     mirroredCPOImage,
+			overrides:      mirrorOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:           "When no registry override matches the CPO image, it should return the image unchanged",
+			annotation:     cpoOverrideImage,
+			overrides:      map[string]string{"registry.redhat.io/redhat": "arohcpocpdev.azurecr.io/redhat"},
+			expectedImage:  cpoOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:           "When no registry overrides are configured, it should return the image unchanged",
+			annotation:     cpoOverrideImage,
+			overrides:      nil,
+			expectedImage:  cpoOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:            "When the CPO image comes from the release payload and the override destination matches its own source, it should rewrite the image only once",
+			overrides:       overlappingOverrides,
+			payloadCPOImage: payloadCPOImage,
+			expectedImage:   "quay.io/cache/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift",
+			expectedSource:  imageregistry.CPOImageSourcePayload,
+		},
+		{
+			name:            "When the CPO image comes from the release payload and a registry override matches, it should return the image mirrored by the release provider",
+			overrides:       mirrorOverrides,
+			payloadCPOImage: payloadCPOImage,
+			expectedImage:   "arohcpocpdev.azurecr.io/openshift-release-dev/ocp-v4.0-art-dev:4.20.0-hypershift",
+			expectedSource:  imageregistry.CPOImageSourcePayload,
+		},
+		{
+			name:           "When the CPO image is overridden by annotation and the override destination matches its own source, it should rewrite the image only once",
+			annotation:     cpoOverrideImage,
+			overrides:      overlappingOverrides,
+			expectedImage:  cachedCPOOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			// Annotating an already mirrored image was the workaround for the CPO not
+			// being mirrored at all, so such HostedClusters must keep resolving to the
+			// same image once the operator starts applying the overrides itself.
+			name:           "When the annotation already names a mirrored image and the override destination matches its own source, it should return the image unchanged",
+			annotation:     cachedCPOOverrideImage,
+			overrides:      overlappingOverrides,
+			expectedImage:  cachedCPOOverrideImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:           "When an identity override covers the registry of an annotated CPO image, it should still apply the more specific override",
+			annotation:     cpoOverrideImage,
+			overrides:      identityOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:           "When another registry is mirrored into the registry of an annotated CPO image, it should still apply the more specific override",
+			annotation:     cpoOverrideImage,
+			overrides:      mirroredIntoSourceOverrides,
+			expectedImage:  mirroredCPOImage,
+			expectedSource: imageregistry.CPOImageSourceAnnotation,
+		},
+		{
+			name:           "When the release payload ships no CPO image, it should return the hypershift operator image unchanged",
+			overrides:      overlappingOverrides,
+			expectedImage:  hypershiftOperatorImage,
+			expectedSource: imageregistry.CPOImageSourceOperator,
+		},
+		{
+			name:      "When the release image lookup fails, it should return an error",
+			overrides: mirrorOverrides,
+			lookupErr: errors.New("failed to look up release image"),
+			expectErr: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			hcluster := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "any"},
+				Spec: hyperv1.HostedClusterSpec{
+					Release:  hyperv1.Release{Image: "quay.io/openshift-release-dev/ocp-release:4.20.0-x86_64"},
+					Platform: hyperv1.PlatformSpec{Type: hyperv1.AzurePlatform},
+				},
+			}
+			if tc.annotation != "" {
+				hcluster.Annotations = map[string]string{hyperv1.ControlPlaneOperatorImageAnnotation: tc.annotation}
+			}
+			if tc.enableOverrides {
+				t.Setenv(controlplaneoperatoroverrides.CPOOverridesEnvVar, "1")
+			}
+
+			// The real decorator, not a mock, so the payload path goes through the same
+			// rewriting it does in production.
+			delegate := &stubReleaseImageProvider{
+				releaseImage: releaseImageWithCPO(overrideTableVersion, tc.payloadCPOImage),
+				err:          tc.lookupErr,
+			}
+			releaseProvider := &releaseinfo.RegistryMirrorProviderDecorator{
+				Delegate:          delegate,
+				RegistryOverrides: tc.overrides,
+			}
+
+			image, imagePullSecret, err := mirroredControlPlaneOperatorImage(t.Context(), hcluster, releaseProvider, hypershiftOperatorImage, basePullSecret, releasePullSecret)
+
+			if tc.expectErr {
+				g.Expect(err).To(HaveOccurred(), "it should return an error when the release image lookup fails")
+				return
+			}
+			g.Expect(err).ToNot(HaveOccurred(), "it should resolve the control plane operator image")
+			g.Expect(image).To(Equal(tc.expectedImage), "it should apply the registry overrides to the control plane operator image exactly once")
+
+			// Only the payload image is read out of the control plane release, so only it
+			// may be looked up with the release credential. Handing that credential to an
+			// image outside the private release can make a readable image unreadable.
+			expectedPullSecret := basePullSecret
+			if tc.expectedSource == imageregistry.CPOImageSourcePayload {
+				expectedPullSecret = releasePullSecret
+			}
+			g.Expect(imagePullSecret).To(Equal(expectedPullSecret), "it should return the pull secret matching the image source")
+
+			// The exported resolver is what the other callers use, so pin the source it
+			// reports rather than inferring it from the image alone.
+			_, source, resolvedPullSecret, err := imageregistry.ResolveControlPlaneOperatorImageWithSource(t.Context(), hcluster, releaseProvider, hypershiftOperatorImage, basePullSecret, releasePullSecret)
+			g.Expect(err).ToNot(HaveOccurred(), "it should resolve the control plane operator image with its source")
+			g.Expect(source).To(Equal(tc.expectedSource), "it should report the precedence rule that produced the image")
+			g.Expect(resolvedPullSecret).To(Equal(expectedPullSecret), "it should return the pull secret matching the image source")
+
+			if tc.annotation == "" {
+				g.Expect(delegate.lookupPullSecret).To(Equal(releasePullSecret), "it should read the release payload with the control plane release pull secret")
+			}
+		})
+	}
+}
+
+func TestReconcileSharedIngressWorkerEndpoint(t *testing.T) {
+	readError := errors.New("router read failed")
+
+	testCases := map[string]struct {
+		topology         hyperv1.AzureTopologyType    // empty means Public.
+		ingress          []corev1.LoadBalancerIngress // nil means the router Service is absent.
+		routerError      error
+		expectedEndpoint hyperv1.APIEndpoint
+		expectedError    error
+	}{
+		"When the first ingress has IP and hostname, it should publish its IP": {
+			ingress: []corev1.LoadBalancerIngress{
+				{IP: "10.0.0.1", Hostname: "first.example"},
+				{IP: "10.0.0.2"},
+			},
+			expectedEndpoint: hyperv1.APIEndpoint{Host: "10.0.0.1", Port: 6443},
+		},
+
+		"When the first ingress has only a hostname, it should publish that hostname": {
+			ingress: []corev1.LoadBalancerIngress{
+				{Hostname: "router.example.com"},
+				{IP: "10.0.0.2"},
+			},
+			expectedEndpoint: hyperv1.APIEndpoint{Host: "router.example.com", Port: 6443},
+		},
+
+		"When the first ingress has no address, it should clear the endpoint": {
+			ingress:          []corev1.LoadBalancerIngress{{}},
+			expectedEndpoint: hyperv1.APIEndpoint{},
+		},
+
+		"When the router is missing, it should clear the endpoint": {
+			expectedEndpoint: hyperv1.APIEndpoint{},
+		},
+
+		"When the router read fails, it should preserve the endpoint and return the error": {
+			routerError:      readError,
+			expectedEndpoint: hyperv1.APIEndpoint{Host: "10.0.0.99", Port: 6443},
+			expectedError:    readError,
+		},
+
+		"When the HostedCluster does not use shared ingress, it should clear the endpoint": {
+			topology:         hyperv1.AzureTopologyPrivate,
+			ingress:          []corev1.LoadBalancerIngress{{IP: "10.0.0.1"}},
+			expectedEndpoint: hyperv1.APIEndpoint{},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			topology := tc.topology
+			if topology == "" {
+				topology = hyperv1.AzureTopologyPublic
+			}
+
+			hc := &hyperv1.HostedCluster{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "clusters"},
+				Spec: hyperv1.HostedClusterSpec{
+					Platform: hyperv1.PlatformSpec{
+						Type: hyperv1.AzurePlatform,
+						Azure: &hyperv1.AzurePlatformSpec{
+							Topology: topology,
+							AzureAuthenticationConfig: hyperv1.AzureAuthenticationConfiguration{
+								AzureAuthenticationConfigType: hyperv1.AzureAuthenticationTypeManagedIdentities,
+							},
+						},
+					},
+				},
+			}
+
+			hcp := controlplaneoperator.HostedControlPlane(hcpmanifests.HostedControlPlaneNamespace(hc.Namespace, hc.Name), hc.Name)
+			hcp.Status.SharedIngressWorkerAPIEndpoint = hyperv1.APIEndpoint{Host: "10.0.0.99", Port: 6443}
+
+			router := sharedingress.RouterPublicService()
+			router.Status.LoadBalancer.Ingress = tc.ingress
+
+			builder := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(hcp).WithStatusSubresource(hcp)
+			if tc.ingress != nil {
+				builder = builder.WithObjects(router)
+			}
+			if tc.routerError != nil {
+				builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+						if key == crclient.ObjectKeyFromObject(router) {
+							return tc.routerError
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+
+			c := builder.Build()
+			r := &HostedClusterReconciler{Client: c}
+
+			err := r.reconcileSharedIngressWorkerEndpoint(t.Context(), hc)
+			if tc.expectedError != nil {
+				g.Expect(err).To(MatchError(tc.expectedError))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+
+			observed := &hyperv1.HostedControlPlane{}
+			g.Expect(c.Get(t.Context(), crclient.ObjectKeyFromObject(hcp), observed)).To(Succeed())
+
+			g.Expect(observed.Status.SharedIngressWorkerAPIEndpoint).To(Equal(tc.expectedEndpoint))
+		})
+	}
+}
+
+func TestEnqueueHostedClustersForSharedIngressRouter(t *testing.T) {
+	t.Setenv("ENABLE_HOSTEDCLUSTERS_ANNOTATION_SCOPING", "true")
+	t.Setenv("HOSTEDCLUSTERS_SCOPE_ANNOTATION", "operator-a")
+	g := NewWithT(t)
+
+	eligible := &hyperv1.HostedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "eligible",
+			Namespace:   "clusters",
+			Annotations: map[string]string{"hypershift.openshift.io/scope": "operator-a"},
+		},
+		Spec: hyperv1.HostedClusterSpec{
+			Platform: hyperv1.PlatformSpec{
+				Type: hyperv1.AzurePlatform,
+				Azure: &hyperv1.AzurePlatformSpec{
+					Topology: hyperv1.AzureTopologyPublic,
+					AzureAuthenticationConfig: hyperv1.AzureAuthenticationConfiguration{
+						AzureAuthenticationConfigType: hyperv1.AzureAuthenticationTypeManagedIdentities,
+					},
+				},
+			},
+		},
+	}
+
+	otherScope := eligible.DeepCopy()
+	otherScope.Name = "other-scope"
+	otherScope.Annotations["hypershift.openshift.io/scope"] = "operator-b"
+
+	c := fake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(eligible, otherScope).Build()
+	mapper := enqueueHostedClustersForSharedIngressRouter(c)
+
+	requests := mapper(t.Context(), sharedingress.RouterPublicService())
+
+	g.Expect(requests).To(ConsistOf(reconcile.Request{NamespacedName: crclient.ObjectKeyFromObject(eligible)}))
 }

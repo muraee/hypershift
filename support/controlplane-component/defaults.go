@@ -282,20 +282,7 @@ func (c *controlPlaneWorkload[T]) setControlPlaneIsolation(podTemplate *corev1.P
 	}
 
 	// set Tolerations
-	podTemplate.Spec.Tolerations = []corev1.Toleration{
-		{
-			Key:      controlPlaneLabelTolerationKey,
-			Operator: corev1.TolerationOpEqual,
-			Value:    "true",
-			Effect:   corev1.TaintEffectNoSchedule,
-		},
-		{
-			Key:      hyperv1.HostedClusterLabel,
-			Operator: corev1.TolerationOpEqual,
-			Value:    clusterKey(hcp),
-			Effect:   corev1.TaintEffectNoSchedule,
-		},
-	}
+	podTemplate.Spec.Tolerations = ControlPlaneIsolationTolerations(clusterKey(hcp))
 	if isolateAsRequestServing {
 		podTemplate.Spec.Tolerations = append(podTemplate.Spec.Tolerations, corev1.Toleration{
 			Key:      hyperv1.RequestServingComponentLabel,
@@ -399,6 +386,28 @@ func (c *controlPlaneWorkload[T]) setControlPlaneIsolation(podTemplate *corev1.P
 				},
 			},
 		}
+	}
+}
+
+// ControlPlaneIsolationTolerations returns the tolerations every control plane pod
+// carries so it can schedule onto management cluster Nodes tainted for hosted
+// control planes, or dedicated to the hosted control plane in hcpNamespace.
+// Pods created outside this framework should use it to stay schedulable on the
+// same Nodes as the rest of the control plane.
+func ControlPlaneIsolationTolerations(hcpNamespace string) []corev1.Toleration {
+	return []corev1.Toleration{
+		{
+			Key:      controlPlaneLabelTolerationKey,
+			Operator: corev1.TolerationOpEqual,
+			Value:    "true",
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
+		{
+			Key:      hyperv1.HostedClusterLabel,
+			Operator: corev1.TolerationOpEqual,
+			Value:    hcpNamespace,
+			Effect:   corev1.TaintEffectNoSchedule,
+		},
 	}
 }
 
@@ -683,6 +692,13 @@ func enforceReadOnlyRootFilesystem(podSpec *corev1.PodSpec) {
 		},
 	})
 	enforceReadOnlyRootFilesystemContainers(podSpec.Containers)
+	// Native sidecars (init containers that restart always) run for the lifetime of the pod like regular containers,
+	// so they get the same hardening. Init containers that run to completion are left unchanged.
+	for i := range podSpec.InitContainers {
+		if restartPolicy := podSpec.InitContainers[i].RestartPolicy; restartPolicy != nil && *restartPolicy == corev1.ContainerRestartPolicyAlways {
+			enforceReadOnlyRootFilesystemContainers(podSpec.InitContainers[i : i+1])
+		}
+	}
 }
 
 func enforceReadOnlyRootFilesystemContainers(containers []corev1.Container) {

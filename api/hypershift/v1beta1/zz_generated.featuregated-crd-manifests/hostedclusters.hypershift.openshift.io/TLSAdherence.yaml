@@ -142,6 +142,26 @@ spec:
                               aws specifies the AWS-specific configuration for Karpenter.
                               Required when platform is "AWS", and forbidden otherwise.
                             properties:
+                              interruptionQueueName:
+                                description: |-
+                                  interruptionQueueName is the name of the SQS queue from which Karpenter reads
+                                  EC2 interruption events to drain and replace affected nodes ahead of time.
+                                  When omitted, interruption handling is disabled.
+                                  It must be an SQS queue name, not a URL or ARN: at most 80 characters in total,
+                                  consisting of alphanumeric characters, '-' or '_', with an optional '.fifo' suffix.
+                                  The queue must be in the same AWS account as the roleARN role and in the region
+                                  set in spec.platform.aws.region, and be used only by this cluster's Karpenter,
+                                  which deletes every message it receives.
+                                  The roleARN role needs sqs:GetQueueUrl, sqs:ReceiveMessage and sqs:DeleteMessage
+                                  on the queue, plus kms:Decrypt on its key if the queue uses SSE-KMS.
+                                maxLength: 80
+                                minLength: 1
+                                type: string
+                                x-kubernetes-validations:
+                                - message: interruptionQueueName must consist of alphanumeric
+                                    characters, '-' or '_', with an optional '.fifo'
+                                    suffix
+                                  rule: self.matches('^[a-zA-Z0-9_-]+(\\.fifo)?$')
                               roleARN:
                                 description: "roleARN specifies the ARN of the IAM
                                   role that Karpenter assumes to provision\nand manage
@@ -2662,6 +2682,28 @@ spec:
                         - HighNodeUtilization
                         - NoScoring
                         type: string
+                      profileCustomizations:
+                        description: |-
+                          profileCustomizations contains configuration for modifying the default behavior of existing scheduler profiles.
+                          Deprecated: no longer needed, since DRA is GA starting with 4.21, and
+                          is enabled by' default in the cluster, this field will be removed in 4.24.
+                        properties:
+                          dynamicResourceAllocation:
+                            description: |-
+                              dynamicResourceAllocation allows to enable or disable dynamic resource allocation within the scheduler.
+                              Dynamic resource allocation is an API for requesting and sharing resources between pods and containers inside a pod.
+                              Third-party resource drivers are responsible for tracking and allocating resources.
+                              Different kinds of resources support arbitrary parameters for defining requirements and initialization.
+                              Valid values are Enabled, Disabled and omitted.
+                              When omitted, this means no opinion and the platform is left to choose a reasonable default,
+                              which is subject to change over time.
+                              The current default is Disabled.
+                            enum:
+                            - ""
+                            - Enabled
+                            - Disabled
+                            type: string
+                        type: object
                     type: object
                 type: object
               controlPlaneRelease:
