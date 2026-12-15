@@ -14,8 +14,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/utils/ptr"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,6 +67,38 @@ func AdvanceRetiredRolloutGeneration(ctx context.Context, c client.Client, cr *h
 	}
 	cr.Spec.RetiredRolloutGeneration = gen
 	return nil
+}
+
+// previousGenerationDrained reports whether the Replace rollout onto currentUserData has fully
+// completed — every replica up-to-date (on the current template) and available, with status observed
+// for the latest spec generation. Only then has CAPI scaled the superseded MachineSet to zero, so the
+// superseded generation's Machines are gone and its payload can be retired. It is the trigger for
+// advancing retiredRolloutGeneration: after a full drain every Machine is on the current generation,
+// so the watermark is the lowest referenced generation minus one. InPlace pools upgrade Machines in
+// place (no MachineDeployment rollout) and are out of scope here; their superseded payloads stay
+// bounded by the generator's retention cap.
+func previousGenerationDrained(ctx context.Context, c client.Client, hcpNamespace, nodePoolName string, upgradeType hyperv1.UpgradeType, currentUserData string) (bool, error) {
+	if upgradeType != hyperv1.UpgradeTypeReplace {
+		return false, nil
+	}
+	md := &capiv1.MachineDeployment{ObjectMeta: metav1.ObjectMeta{Namespace: hcpNamespace, Name: nodePoolName}}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(md), md); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// The MD must actually be pointed at the current userdata; otherwise "up-to-date" would count
+	// replicas still on the previous generation as current.
+	if ptr.Deref(md.Spec.Template.Spec.Bootstrap.DataSecretName, "") != currentUserData || md.Spec.Replicas == nil {
+		return false, nil
+	}
+	want := *md.Spec.Replicas
+	s := md.Status
+	return s.ObservedGeneration >= md.Generation &&
+		ptr.Deref(s.Replicas, -1) == want &&
+		ptr.Deref(s.UpToDateReplicas, -1) == want &&
+		ptr.Deref(s.AvailableReplicas, -1) == want, nil
 }
 
 // joinAdditionalRolloutInputs combines the caller's additionalRolloutInputs with the global-config
@@ -334,6 +369,25 @@ func (rec *consumerReconcile) currentAdoptionDecision(ctx context.Context, cr *h
 	if err := reconcileLegacyInPlaceSecret(ctx, rec.c, rec.store, rec.in.MachineSetName,
 		rec.nodePool.Spec.Management.UpgradeType, rec.in.ReleaseVersion, cr.Status.Current, cr); err != nil {
 		return AdoptionDecision{}, err
+	}
+
+	// Once the Replace rollout onto the current generation has drained every superseded one, advance
+	// the retiredRolloutGeneration watermark: the generator's retention floor follows the watermark,
+	// so it frees the superseded payloads and userData Secrets. After a full drain every Machine is
+	// on the current generation, so the watermark is the lowest referenced generation minus one.
+	// Level-triggered and monotonic; a no-op until the drain, and never below what a superseding
+	// rollout still references. InPlace pools are out of scope (see previousGenerationDrained).
+	if cr.Status.Current.RolloutGeneration > cr.Status.OldestRetainedRolloutGeneration {
+		drained, err := previousGenerationDrained(ctx, rec.c, rec.hcpNamespace, rec.nodePool.GetName(),
+			rec.nodePool.Spec.Management.UpgradeType, cr.Status.Current.UserDataSecret.Name)
+		if err != nil {
+			return AdoptionDecision{}, err
+		}
+		if drained {
+			if err := AdvanceRetiredRolloutGeneration(ctx, rec.c, cr, cr.Status.Current.RolloutGeneration-1); err != nil {
+				return AdoptionDecision{}, err
+			}
+		}
 	}
 	return decision, nil
 }
