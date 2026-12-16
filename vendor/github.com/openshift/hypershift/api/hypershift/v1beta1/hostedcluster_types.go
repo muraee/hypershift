@@ -451,6 +451,16 @@ const (
 	// DisableIgnitionServerAnnotation controls skipping of the ignition server deployment.
 	DisableIgnitionServerAnnotation = "hypershift.openshift.io/disable-ignition-server"
 
+	// IgnitionPayloadSystemActiveAnnotation is set on the HostedControlPlane by the control-plane
+	// operator while its IgnitionPayloadSystem feature-gate evaluation is enabled for this control
+	// plane, i.e. while it stands its own ignition components down so the HyperShift Operator owns the
+	// re-architected ones. The HyperShift Operator requires it, in addition to the CPO image label,
+	// before taking the ignition components over: the label only proves the stand-down code is present
+	// in the image, while this annotation reports the runtime decision, so a control plane at a
+	// release whose CPO predates the feature-gate enablement keeps its CPO-managed legacy ignition
+	// components instead of two owners fighting over the same-named ones.
+	IgnitionPayloadSystemActiveAnnotation = "hypershift.openshift.io/ignition-payload-system-active"
+
 	// KubeAPIServerGoAwayChance allows the --goaway-chance parameter of the kube-apiserver to be overridden from its default of 0
 	KubeAPIServerGoAwayChance = "hypershift.openshift.io/kube-apiserver-goaway-chance"
 

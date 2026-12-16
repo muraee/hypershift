@@ -28,6 +28,15 @@ func ignitionPayloadConsumerEnabled(hcluster *hyperv1.HostedCluster, cpoSupports
 	if !featuregate.Gate().Enabled(featuregate.IgnitionPayloadSystem) {
 		return false
 	}
+	// The HostedCluster annotation is the HyperShift Operator's latched take-over decision, set once
+	// it observed the CPO's report. The take-over is one-way — a CPO that supports the split system
+	// always supports it, its feature gate being fixed per image — so the CPO's report is never
+	// consulted again: deleting it cannot flip a cluster back onto the legacy system, which nothing
+	// supports once the components are taken over.
+	_, latched := hcluster.Annotations[hyperv1.IgnitionPayloadSystemActiveAnnotation]
+	if !latched {
+		return false
+	}
 	// Without the CPO capability, the consumer must stay on the legacy path, or it would point
 	// NodePools at a generator that never publishes their userData.
 	if !cpoSupportsIgnitionPayloadSystem {
